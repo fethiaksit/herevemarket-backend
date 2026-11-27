@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -24,10 +23,15 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/crypto/bcrypt"
 
+	"backend/internal/config"
 	"backend/internal/models"
 )
 
-const refreshCookieName = "refresh_token"
+const (
+	refreshCookieName      = "refresh_token"
+	MinNewPasswordLength   = 8
+	MaxBcryptPasswordBytes = 72
+)
 
 type RegisterRequest struct {
 	FirstName string `json:"firstName" binding:"required"`
@@ -41,13 +45,17 @@ type RegisterUserRequest struct {
 	Email    string `json:"email" binding:"required"`
 	Password string `json:"password" binding:"required"`
 	Name     string `json:"name" binding:"required"`
+	Phone    string `json:"phone"`
 }
 
 type LoginResponseUser struct {
 	ID        string `json:"id"`
-	FirstName string `json:"firstName"`
-	LastName  string `json:"lastName"`
+	Name      string `json:"name,omitempty"`
+	FirstName string `json:"firstName,omitempty"`
+	LastName  string `json:"lastName,omitempty"`
 	Email     string `json:"email"`
+	Phone     string `json:"phone,omitempty"`
+	Role      string `json:"role,omitempty"`
 }
 
 type LoginRequest struct {
@@ -59,55 +67,226 @@ type RefreshRequest struct {
 	RefreshToken string `json:"refreshToken" binding:"required"`
 }
 
-type AuthTokens struct {
-	AccessToken  string `json:"accessToken"`
-	RefreshToken string `json:"refreshToken"`
-	ExpiresIn    int64  `json:"expiresIn"`
+// ValidateNewPassword enforces minimum length (8 chars) and Bcrypt's 72-byte ceiling.
+func ValidateNewPassword(password string) (string, string, bool) {
+	if len(strings.TrimSpace(password)) == 0 {
+		return "VALIDATION_ERROR", "Şifre zorunludur.", false
+	}
+	if len(password) < MinNewPasswordLength {
+		return "VALIDATION_ERROR", fmt.Sprintf("Şifre en az %d karakter olmalıdır.", MinNewPasswordLength), false
+	}
+	if len([]byte(password)) > MaxBcryptPasswordBytes {
+		return "PASSWORD_TOO_LONG", fmt.Sprintf("Şifre en fazla %d bayt uzunluğunda olabilir.", MaxBcryptPasswordBytes), false
+	}
+	return "", "", true
+}
+
+// UnifiedAccount abstracts an authenticated account from either `users` or `customers` collection
+// without destructively merging existing MongoDB collections.
+type UnifiedAccount struct {
+	ID           primitive.ObjectID
+	Email        string
+	PasswordHash string
+	Name         string
+	FirstName    string
+	LastName     string
+	Phone        string
+	Role         string
+	IsActive     bool
+	Addresses    []models.Address
+	Favorites    []primitive.ObjectID
+	Collection   string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+func findAccountByEmail(ctx context.Context, db *mongo.Database, email string) (*UnifiedAccount, error) {
+	normalized := strings.ToLower(strings.TrimSpace(email))
+
+	var user models.User
+	err := db.Collection("users").FindOne(ctx, bson.M{"email": normalized}).Decode(&user)
+	if err == nil {
+		isActive := true
+		if user.IsActive != nil {
+			isActive = *user.IsActive
+		}
+		role := strings.TrimSpace(user.Role)
+		if role == "" || role == "user" {
+			role = "customer"
+		}
+		return &UnifiedAccount{
+			ID:           user.ID,
+			Email:        user.Email,
+			PasswordHash: user.PasswordHash,
+			Name:         user.Name,
+			Phone:        user.Phone,
+			Role:         role,
+			IsActive:     isActive,
+			Addresses:    user.Addresses,
+			Favorites:    user.Favorites,
+			Collection:   "users",
+			CreatedAt:    user.CreatedAt,
+			UpdatedAt:    user.UpdatedAt,
+		}, nil
+	}
+	if err != mongo.ErrNoDocuments {
+		return nil, err
+	}
+
+	var customer models.Customer
+	err = db.Collection("customers").FindOne(ctx, bson.M{"email": normalized}).Decode(&customer)
+	if err == nil {
+		name := strings.TrimSpace(customer.Name)
+		if name == "" {
+			name = strings.TrimSpace(strings.TrimSpace(customer.FirstName) + " " + strings.TrimSpace(customer.LastName))
+		}
+		if name == "" {
+			name = "Kullanıcı"
+		}
+		role := strings.TrimSpace(customer.Role)
+		if role == "" || role == "user" {
+			role = "customer"
+		}
+		return &UnifiedAccount{
+			ID:           customer.ID,
+			Email:        customer.Email,
+			PasswordHash: customer.PasswordHash,
+			Name:         name,
+			FirstName:    customer.FirstName,
+			LastName:     customer.LastName,
+			Phone:        customer.Phone,
+			Role:         role,
+			IsActive:     customer.IsActive,
+			Addresses:    customer.Addresses,
+			Favorites:    customer.Favorites,
+			Collection:   "customers",
+			CreatedAt:    customer.CreatedAt,
+			UpdatedAt:    customer.UpdatedAt,
+		}, nil
+	}
+	if err != mongo.ErrNoDocuments {
+		return nil, err
+	}
+
+	return nil, mongo.ErrNoDocuments
+}
+
+func findAccountByID(ctx context.Context, db *mongo.Database, id primitive.ObjectID) (*UnifiedAccount, error) {
+	var user models.User
+	err := db.Collection("users").FindOne(ctx, bson.M{"_id": id}).Decode(&user)
+	if err == nil {
+		isActive := true
+		if user.IsActive != nil {
+			isActive = *user.IsActive
+		}
+		role := strings.TrimSpace(user.Role)
+		if role == "" || role == "user" {
+			role = "customer"
+		}
+		return &UnifiedAccount{
+			ID:           user.ID,
+			Email:        user.Email,
+			PasswordHash: user.PasswordHash,
+			Name:         user.Name,
+			Phone:        user.Phone,
+			Role:         role,
+			IsActive:     isActive,
+			Addresses:    user.Addresses,
+			Favorites:    user.Favorites,
+			Collection:   "users",
+			CreatedAt:    user.CreatedAt,
+			UpdatedAt:    user.UpdatedAt,
+		}, nil
+	}
+	if err != mongo.ErrNoDocuments {
+		return nil, err
+	}
+
+	var customer models.Customer
+	err = db.Collection("customers").FindOne(ctx, bson.M{"_id": id}).Decode(&customer)
+	if err == nil {
+		name := strings.TrimSpace(customer.Name)
+		if name == "" {
+			name = strings.TrimSpace(strings.TrimSpace(customer.FirstName) + " " + strings.TrimSpace(customer.LastName))
+		}
+		if name == "" {
+			name = "Kullanıcı"
+		}
+		role := strings.TrimSpace(customer.Role)
+		if role == "" || role == "user" {
+			role = "customer"
+		}
+		return &UnifiedAccount{
+			ID:           customer.ID,
+			Email:        customer.Email,
+			PasswordHash: customer.PasswordHash,
+			Name:         name,
+			FirstName:    customer.FirstName,
+			LastName:     customer.LastName,
+			Phone:        customer.Phone,
+			Role:         role,
+			IsActive:     customer.IsActive,
+			Addresses:    customer.Addresses,
+			Favorites:    customer.Favorites,
+			Collection:   "customers",
+			CreatedAt:    customer.CreatedAt,
+			UpdatedAt:    customer.UpdatedAt,
+		}, nil
+	}
+	if err != mongo.ErrNoDocuments {
+		return nil, err
+	}
+
+	return nil, mongo.ErrNoDocuments
 }
 
 func Register(db *mongo.Database, jwtSecret string, accessTTL time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		body, err := io.ReadAll(c.Request.Body)
-		if err != nil {
-			log.Println("[AUTH] [ERROR] register read body failed:", err)
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı bağlantısı kurulamadı."})
 			return
 		}
-		log.Printf("[AUTH] [DEBUG] register content-type: %s", c.GetHeader("Content-Type"))
-		log.Printf("[AUTH] [DEBUG] register raw body: %s", string(body))
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı servisi geçici olarak kullanılamıyor."})
+			return
+		}
+
+		body, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body", "message": "Geçersiz istek gövdesi."})
+			return
+		}
+		// Security: NEVER log raw registration body (contains plaintext password!)
 
 		if len(bytes.TrimSpace(body)) == 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "request body is required"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "request body is required", "message": "İstek gövdesi zorunludur."})
 			return
 		}
 
 		var payload map[string]interface{}
 		if err := json.Unmarshal(body, &payload); err != nil {
-			log.Println("[AUTH] [ERROR] register parse failed:", err)
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON payload", "details": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON payload", "message": "Geçersiz JSON formatı."})
 			return
 		}
 
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
 
-		hasCustomerFields := false
-		if _, ok := payload["firstName"]; ok {
-			hasCustomerFields = true
-		}
-		if _, ok := payload["lastName"]; ok {
-			hasCustomerFields = true
-		}
-		if _, ok := payload["phone"]; ok {
-			hasCustomerFields = true
+		_, hasFirst := payload["firstName"]
+		_, hasLast := payload["lastName"]
+		_, hasName := payload["name"]
+
+		refreshTTL := config.AppEnv.RefreshTokenTTL
+		if refreshTTL <= 0 {
+			refreshTTL = 7 * 24 * time.Hour
 		}
 
-		if hasCustomerFields {
+		if (hasFirst || hasLast) && !hasName {
 			var customerReq RegisterRequest
 			if err := c.ShouldBindBodyWith(&customerReq, binding.JSON); err != nil {
 				respondValidationError(c, err)
 				return
 			}
-			registerCustomer(c, db, customerReq)
+			registerCustomer(c, db, customerReq, jwtSecret, accessTTL, refreshTTL)
 			return
 		}
 
@@ -116,7 +295,7 @@ func Register(db *mongo.Database, jwtSecret string, accessTTL time.Duration) gin
 			respondValidationError(c, err)
 			return
 		}
-		registerUser(c, db, userReq, jwtSecret, accessTTL)
+		registerUser(c, db, userReq, jwtSecret, accessTTL, refreshTTL)
 	}
 }
 
@@ -135,12 +314,13 @@ func respondValidationError(c *gin.Context, err error) {
 		}
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":   "validation failed",
+			"message": "Lütfen zorunlu alanları kontrol edin.",
 			"details": details,
 		})
 		return
 	}
 
-	c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body", "details": err.Error()})
+	c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body", "message": "İstek doğrulanamadı."})
 }
 
 func lowerCamel(field string) string {
@@ -152,178 +332,224 @@ func lowerCamel(field string) string {
 
 func Login(db *mongo.Database, jwtSecret string, accessTTL, refreshTTL time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı bağlantısı kurulamadı."})
+			return
+		}
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı servisi geçici olarak kullanılamıyor."})
+			return
+		}
+
 		var req LoginRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "VALIDATION_ERROR", "message": "E-posta ve şifre zorunludur."})
 			return
 		}
 
 		email := strings.ToLower(strings.TrimSpace(req.Email))
 		if email == "" || strings.TrimSpace(req.Password) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "email and password are required"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "VALIDATION_ERROR", "message": "E-posta ve şifre zorunludur."})
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Prevent bcrypt 72-byte truncation collisions and oversized DoS payloads
+		if len([]byte(req.Password)) > MaxBcryptPasswordBytes {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "INVALID_CREDENTIALS", "message": "E-posta veya şifre hatalı."})
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"email": email}).Decode(&user); err == nil {
-			if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
-				log.Println("[AUTH] [ERROR] login invalid credentials for user")
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
-				return
-			}
-
-			tokens, err := issueTokens(c, db, user.ID, user.Email, "user", jwtSecret, accessTTL, refreshTTL)
-			if err != nil {
-				log.Println("[AUTH] [ERROR] login token generation failed:", err)
-				return
-			}
-
-			setRefreshCookie(c, tokens.RefreshToken, refreshTTL)
-
-			log.Println("[AUTH] [INFO] user login succeeded:", user.Email)
-			c.JSON(http.StatusOK, gin.H{
-				"accessToken":  tokens.AccessToken,
-				"refreshToken": tokens.RefreshToken,
-				"expiresIn":    tokens.ExpiresIn,
-				"user": gin.H{
-					"id":    user.ID.Hex(),
-					"name":  user.Name,
-					"email": user.Email,
-				},
-			})
-			return
-		} else if err != mongo.ErrNoDocuments {
-			log.Println("[AUTH] [ERROR] login user lookup failed:", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		account, err := findAccountByEmail(ctx, db, email)
+		if err == mongo.ErrNoDocuments {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "INVALID_CREDENTIALS", "message": "E-posta veya şifre hatalı."})
 			return
 		}
-
-		var customer models.Customer
-		if err := db.Collection("customers").FindOne(ctx, bson.M{"email": email}).Decode(&customer); err != nil {
-			log.Println("[AUTH] [ERROR] login invalid credentials for customer")
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
-			return
-		}
-
-		if !customer.IsActive {
-			log.Println("[AUTH] [ERROR] customer inactive:", email)
-			c.JSON(http.StatusForbidden, gin.H{"error": "user is inactive"})
-			return
-		}
-
-		if err := bcrypt.CompareHashAndPassword([]byte(customer.PasswordHash), []byte(req.Password)); err != nil {
-			log.Println("[AUTH] [ERROR] login invalid credentials for customer")
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
-			return
-		}
-
-		tokens, err := issueTokens(c, db, customer.ID, customer.Email, customer.Role, jwtSecret, accessTTL, refreshTTL)
 		if err != nil {
-			log.Println("[AUTH] [ERROR] customer login token generation failed:", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı hatası oluştu."})
+			return
+		}
+
+		if !account.IsActive {
+			c.JSON(http.StatusForbidden, gin.H{"error": "ACCOUNT_DISABLED", "message": "Hesabınız aktif değil."})
+			return
+		}
+
+		if err := bcrypt.CompareHashAndPassword([]byte(account.PasswordHash), []byte(req.Password)); err != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "INVALID_CREDENTIALS", "message": "E-posta veya şifre hatalı."})
+			return
+		}
+
+		tokens, err := issueTokensWithFamily(ctx, db, account.ID, account.Email, account.Role, account.Collection, "", jwtSecret, accessTTL, refreshTTL)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Oturum oluşturulamadı."})
 			return
 		}
 
 		setRefreshCookie(c, tokens.RefreshToken, refreshTTL)
 
-		log.Println("[AUTH] [INFO] customer login succeeded:", customer.Email)
 		c.JSON(http.StatusOK, gin.H{
 			"accessToken":  tokens.AccessToken,
+			"token":        tokens.AccessToken,
 			"refreshToken": tokens.RefreshToken,
 			"expiresIn":    tokens.ExpiresIn,
 			"user": LoginResponseUser{
-				ID:        customer.ID.Hex(),
-				FirstName: customer.FirstName,
-				LastName:  customer.LastName,
-				Email:     customer.Email,
+				ID:        account.ID.Hex(),
+				Name:      account.Name,
+				FirstName: account.FirstName,
+				LastName:  account.LastName,
+				Email:     account.Email,
+				Phone:     account.Phone,
+				Role:      account.Role,
 			},
 		})
 	}
 }
 
+// Refresh performs atomic conditional refresh token consumption, token family rotation, and reuse detection.
 func Refresh(db *mongo.Database, jwtSecret string, accessTTL, refreshTTL time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı bağlantısı kurulamadı."})
+			return
+		}
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı servisi geçici olarak kullanılamıyor."})
+			return
+		}
+
 		plain := readRefreshToken(c)
 		if plain == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "refreshToken is required"})
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "AUTH_REQUIRED", "message": "Oturum anahtarı zorunludur."})
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
+		now := time.Now()
 		hash := hashToken(plain)
-		var token models.RefreshToken
-		if err := db.Collection("refresh_tokens").FindOne(ctx, bson.M{
-			"tokenHash": hash,
-			"revoked":   false,
-		}).Decode(&token); err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid refresh token"})
-			return
-		}
 
-		if time.Now().After(token.ExpiresAt) {
-			_, _ = db.Collection("refresh_tokens").UpdateByID(ctx, token.ID, bson.M{"$set": bson.M{"revoked": true}})
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "refresh token expired"})
-			return
-		}
+		// 1. Atomic conditional update: only consumes the token if it is unrevoked AND unexpired!
+		var consumedToken models.RefreshToken
+		err := db.Collection("refresh_tokens").FindOneAndUpdate(
+			ctx,
+			bson.M{
+				"tokenHash": hash,
+				"revoked":   false,
+				"expiresAt": bson.M{"$gt": now},
+			},
+			bson.M{
+				"$set": bson.M{
+					"revoked":      true,
+					"revokedAt":    now,
+					"revokeReason": "rotated",
+				},
+			},
+		).Decode(&consumedToken)
 
-		userID := token.UserID
-		userEmail := ""
-		userRole := "user"
-		responseUser := gin.H{"id": userID.Hex()}
-
-		var customer models.Customer
-		if err := db.Collection("customers").FindOne(ctx, bson.M{"_id": userID}).Decode(&customer); err == nil {
-			if !customer.IsActive {
-				c.JSON(http.StatusForbidden, gin.H{"error": "user is inactive"})
-				return
-			}
-			userEmail = customer.Email
-			userRole = customer.Role
-			responseUser = gin.H{
-				"id":        customer.ID.Hex(),
-				"firstName": customer.FirstName,
-				"lastName":  customer.LastName,
-				"email":     customer.Email,
-			}
-		} else {
-			var user models.User
-			if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "user not found"})
-				return
-			}
-			userEmail = user.Email
-			userRole = "user"
-			responseUser = gin.H{
-				"id":    user.ID.Hex(),
-				"name":  user.Name,
-				"email": user.Email,
-			}
-		}
-
-		newTokens, err := issueTokens(c, db, userID, userEmail, userRole, jwtSecret, accessTTL, refreshTTL)
 		if err != nil {
+			if err == mongo.ErrNoDocuments {
+				// Determine if this was a token reuse attack, an expired token, or unknown token
+				var existing models.RefreshToken
+				lookupErr := db.Collection("refresh_tokens").FindOne(ctx, bson.M{"tokenHash": hash}).Decode(&existing)
+				if lookupErr == nil {
+					if existing.Revoked {
+						// TOKEN REUSE DETECTED! Revoke entire token family and all refresh tokens for this user
+						revokeFilter := bson.M{"userId": existing.UserID}
+						if existing.FamilyID != "" {
+							revokeFilter = bson.M{
+								"$or": []bson.M{
+									{"userId": existing.UserID},
+									{"familyId": existing.FamilyID},
+								},
+							}
+						}
+						_, _ = db.Collection("refresh_tokens").UpdateMany(ctx, revokeFilter, bson.M{
+							"$set": bson.M{
+								"revoked":      true,
+								"revokedAt":    now,
+								"revokeReason": "reuse_detected",
+							},
+						})
+						clearRefreshCookie(c)
+						c.JSON(http.StatusUnauthorized, gin.H{
+							"error":   "TOKEN_REUSE_DETECTED",
+							"message": "Oturum anahtarınız daha önce kullanılmış. Güvenliğiniz için tüm oturumlar kapatıldı.",
+						})
+						return
+					}
+					if now.After(existing.ExpiresAt) {
+						_, _ = db.Collection("refresh_tokens").UpdateByID(ctx, existing.ID, bson.M{
+							"$set": bson.M{"revoked": true, "revokedAt": now, "revokeReason": "expired"},
+						})
+						clearRefreshCookie(c)
+						c.JSON(http.StatusUnauthorized, gin.H{"error": "TOKEN_EXPIRED", "message": "Oturum süreniz doldu."})
+						return
+					}
+				}
+				clearRefreshCookie(c)
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "TOKEN_INVALID", "message": "Geçersiz oturum anahtarı."})
+				return
+			}
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı hatası oluştu."})
 			return
 		}
 
-		setRefreshCookie(c, newTokens.RefreshToken, refreshTTL)
+		// 2. Load the account from either `users` or `customers`
+		account, err := findAccountByID(ctx, db, consumedToken.UserID)
+		if err == mongo.ErrNoDocuments {
+			clearRefreshCookie(c)
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "USER_NOT_FOUND", "message": "Kullanıcı bulunamadı."})
+			return
+		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı hatası oluştu."})
+			return
+		}
+		if !account.IsActive {
+			clearRefreshCookie(c)
+			c.JSON(http.StatusForbidden, gin.H{"error": "ACCOUNT_DISABLED", "message": "Hesabınız aktif değil."})
+			return
+		}
 
-		_, _ = db.Collection("refresh_tokens").UpdateByID(ctx, token.ID, bson.M{
+		familyID := consumedToken.FamilyID
+		if familyID == "" {
+			familyID = generateRandomHex(16)
+		}
+
+		// 3. Mint new token pair in the same token family
+		newTokens, err := issueTokensWithFamily(ctx, db, account.ID, account.Email, account.Role, account.Collection, familyID, jwtSecret, accessTTL, refreshTTL)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Oturum yenilenemedi."})
+			return
+		}
+
+		_, _ = db.Collection("refresh_tokens").UpdateByID(ctx, consumedToken.ID, bson.M{
 			"$set": bson.M{
-				"revoked":         true,
 				"replacedByToken": newTokens.RefreshTokenID,
+				"replacedByHash":  newTokens.RefreshTokenHash,
 			},
 		})
+
+		setRefreshCookie(c, newTokens.RefreshToken, refreshTTL)
 
 		c.JSON(http.StatusOK, gin.H{
 			"accessToken":  newTokens.AccessToken,
 			"token":        newTokens.AccessToken,
 			"refreshToken": newTokens.RefreshToken,
 			"expiresIn":    newTokens.ExpiresIn,
-			"user":         responseUser,
+			"user": LoginResponseUser{
+				ID:        account.ID.Hex(),
+				Name:      account.Name,
+				FirstName: account.FirstName,
+				LastName:  account.LastName,
+				Email:     account.Email,
+				Phone:     account.Phone,
+				Role:      account.Role,
+			},
 		})
 	}
 }
@@ -331,46 +557,42 @@ func Refresh(db *mongo.Database, jwtSecret string, accessTTL, refreshTTL time.Du
 func Logout(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		plain := readRefreshToken(c)
-		if plain == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "refreshToken is required"})
-			return
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		hash := hashToken(plain)
-		res, err := db.Collection("refresh_tokens").UpdateOne(ctx, bson.M{
-			"tokenHash": hash,
-			"revoked":   false,
-		}, bson.M{"$set": bson.M{"revoked": true}})
-
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-			return
-		}
-		if res.MatchedCount == 0 {
-			clearRefreshCookie(c)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid refresh token"})
-			return
-		}
-
 		clearRefreshCookie(c)
-		c.JSON(http.StatusOK, gin.H{"message": "logged out"})
+
+		if plain == "" {
+			c.JSON(http.StatusOK, gin.H{"message": "logged out", "success": true})
+			return
+		}
+
+		if db != nil {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+			defer cancel()
+
+			hash := hashToken(plain)
+			now := time.Now()
+			_, _ = db.Collection("refresh_tokens").UpdateOne(
+				ctx,
+				bson.M{"tokenHash": hash},
+				bson.M{"$set": bson.M{"revoked": true, "revokedAt": now, "revokeReason": "logout"}},
+			)
+		}
+
+		c.JSON(http.StatusOK, gin.H{"message": "logged out", "success": true})
 	}
 }
 
 func readRefreshToken(c *gin.Context) string {
-	if cookieToken, err := c.Cookie(refreshCookieName); err == nil {
-		cookieToken = strings.TrimSpace(cookieToken)
-		if cookieToken != "" {
-			return cookieToken
+	var req RefreshRequest
+	if err := c.ShouldBindJSON(&req); err == nil {
+		if trimmed := strings.TrimSpace(req.RefreshToken); trimmed != "" {
+			return trimmed
 		}
 	}
 
-	var req RefreshRequest
-	if err := c.ShouldBindJSON(&req); err == nil {
-		return strings.TrimSpace(req.RefreshToken)
+	if cookieToken, err := c.Cookie(refreshCookieName); err == nil {
+		if trimmed := strings.TrimSpace(cookieToken); trimmed != "" {
+			return trimmed
+		}
 	}
 
 	return ""
@@ -378,207 +600,279 @@ func readRefreshToken(c *gin.Context) string {
 
 func setRefreshCookie(c *gin.Context, refreshToken string, refreshTTL time.Duration) {
 	c.SetSameSite(http.SameSiteLaxMode)
+	isSecure := config.AppEnv.Environment == "production" || config.AppEnv.Environment == "staging"
 	c.SetCookie(
 		refreshCookieName,
 		refreshToken,
 		int(refreshTTL.Seconds()),
 		"/",
-		".herevemarket.com",
-		true,
+		"",
+		isSecure,
 		true,
 	)
-
 }
 
 func clearRefreshCookie(c *gin.Context) {
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(refreshCookieName, "", -1, "/", ".herevemarket.com", true, true)
+	isSecure := config.AppEnv.Environment == "production" || config.AppEnv.Environment == "staging"
+	c.SetCookie(refreshCookieName, "", -1, "/", "", isSecure, true)
 }
 
-func registerCustomer(c *gin.Context, db *mongo.Database, req RegisterRequest) {
+func registerCustomer(c *gin.Context, db *mongo.Database, req RegisterRequest, jwtSecret string, accessTTL, refreshTTL time.Duration) {
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if email == "" || strings.TrimSpace(req.Password) == "" || strings.TrimSpace(req.FirstName) == "" || strings.TrimSpace(req.LastName) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "firstName, lastName, email and password are required"})
+	firstName := strings.TrimSpace(req.FirstName)
+	lastName := strings.TrimSpace(req.LastName)
+
+	if email == "" || firstName == "" || lastName == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "VALIDATION_ERROR", "message": "Ad, soyad, e-posta ve şifre zorunludur."})
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if errCode, errMsg, ok := ValidateNewPassword(req.Password); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errCode, "message": errMsg})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	count, err := db.Collection("customers").CountDocuments(ctx, bson.M{"email": email})
-	if err != nil {
-		log.Println("[AUTH] [ERROR] customer register db error:", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+	existing, err := findAccountByEmail(ctx, db, email)
+	if err != nil && err != mongo.ErrNoDocuments {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı hatası oluştu."})
 		return
 	}
-	if count > 0 {
-		log.Println("[AUTH] [ERROR] customer register email exists:", email)
-		c.JSON(http.StatusConflict, gin.H{"error": "email already registered"})
+	if existing != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "EMAIL_EXISTS", "message": "Bu e-posta adresi ile kayıtlı bir hesap zaten var."})
 		return
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		log.Println("[AUTH] [ERROR] customer register password hash failed:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "password hash failed"})
 		return
 	}
 
 	now := time.Now()
+	fullName := strings.TrimSpace(firstName + " " + lastName)
 	customer := models.Customer{
-		FirstName:    strings.TrimSpace(req.FirstName),
-		LastName:     strings.TrimSpace(req.LastName),
+		FirstName:    firstName,
+		LastName:     lastName,
+		Name:         fullName,
 		Email:        email,
 		Phone:        strings.TrimSpace(req.Phone),
 		PasswordHash: string(hash),
 		IsActive:     true,
-		Role:         "user",
+		Role:         "customer",
+		Addresses:    []models.Address{},
+		Favorites:    []primitive.ObjectID{},
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 
-	if _, err := db.Collection("customers").InsertOne(ctx, customer); err != nil {
-		log.Println("[AUTH] [ERROR] customer register insert failed:", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+	res, err := db.Collection("customers").InsertOne(ctx, customer)
+	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "EMAIL_EXISTS", "message": "Bu e-posta adresi ile kayıtlı bir hesap zaten var."})
+			return
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Kullanıcı kaydedilemedi."})
 		return
 	}
 
-	log.Println("[AUTH] [INFO] customer registered:", email)
-	c.JSON(http.StatusCreated, gin.H{"message": "User registered successfully"})
+	id, _ := res.InsertedID.(primitive.ObjectID)
+	tokens, err := issueTokensWithFamily(ctx, db, id, email, "customer", "customers", "", jwtSecret, accessTTL, refreshTTL)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Oturum oluşturulamadı."})
+		return
+	}
+
+	setRefreshCookie(c, tokens.RefreshToken, refreshTTL)
+
+	c.JSON(http.StatusCreated, gin.H{
+		"message":      "User registered successfully",
+		"accessToken":  tokens.AccessToken,
+		"refreshToken": tokens.RefreshToken,
+		"expiresIn":    tokens.ExpiresIn,
+		"user": gin.H{
+			"id":        id.Hex(),
+			"name":      fullName,
+			"firstName": firstName,
+			"lastName":  lastName,
+			"email":     email,
+			"role":      "customer",
+		},
+	})
 }
 
-func registerUser(c *gin.Context, db *mongo.Database, req RegisterUserRequest, jwtSecret string, accessTTL time.Duration) {
+func registerUser(c *gin.Context, db *mongo.Database, req RegisterUserRequest, jwtSecret string, accessTTL, refreshTTL time.Duration) {
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	name := strings.TrimSpace(req.Name)
-	password := strings.TrimSpace(req.Password)
-	if email == "" || name == "" || password == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "email, password and name are required"})
+	if email == "" || len(name) < 2 || len(name) > 100 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "VALIDATION_ERROR", "message": "Geçerli bir ad soyad ve e-posta giriniz."})
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if errCode, errMsg, ok := ValidateNewPassword(req.Password); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errCode, "message": errMsg})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	count, err := db.Collection("users").CountDocuments(ctx, bson.M{"email": email})
-	if err != nil {
-		log.Println("[AUTH] [ERROR] user register db error:", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+	existing, err := findAccountByEmail(ctx, db, email)
+	if err != nil && err != mongo.ErrNoDocuments {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı hatası oluştu."})
 		return
 	}
-	if count > 0 {
-		log.Println("[AUTH] [ERROR] user register email exists:", email)
-		c.JSON(http.StatusConflict, gin.H{"error": "email already registered"})
+	if existing != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "EMAIL_EXISTS", "message": "Bu e-posta adresi ile kayıtlı bir hesap zaten var."})
 		return
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		log.Println("[AUTH] [ERROR] user register password hash failed:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "password hash failed"})
 		return
 	}
 
 	now := time.Now()
+	isActive := true
 	user := models.User{
 		Email:        email,
 		PasswordHash: string(hash),
 		Name:         name,
+		Phone:        strings.TrimSpace(req.Phone),
+		Role:         "customer",
+		IsActive:     &isActive,
 		Addresses:    []models.Address{},
+		Favorites:    []primitive.ObjectID{},
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 
 	res, err := db.Collection("users").InsertOne(ctx, user)
 	if err != nil {
-		log.Println("[AUTH] [ERROR] user register insert failed:", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		if mongo.IsDuplicateKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "EMAIL_EXISTS", "message": "Bu e-posta adresi ile kayıtlı bir hesap zaten var."})
+			return
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Kullanıcı kaydedilemedi."})
 		return
 	}
 
 	id, _ := res.InsertedID.(primitive.ObjectID)
-	accessToken, err := issueUserToken(id, email, jwtSecret, accessTTL)
+	tokens, err := issueTokensWithFamily(ctx, db, id, email, "customer", "users", "", jwtSecret, accessTTL, refreshTTL)
 	if err != nil {
-		log.Println("[AUTH] [ERROR] user register token generation failed:", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "token generation failed"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Oturum oluşturulamadı."})
 		return
 	}
 
-	log.Println("[AUTH] [INFO] user registered:", email)
+	setRefreshCookie(c, tokens.RefreshToken, refreshTTL)
+
 	c.JSON(http.StatusCreated, gin.H{
-		"accessToken": accessToken,
+		"accessToken":  tokens.AccessToken,
+		"refreshToken": tokens.RefreshToken,
+		"expiresIn":    tokens.ExpiresIn,
 		"user": gin.H{
 			"id":    id.Hex(),
 			"name":  name,
 			"email": email,
+			"role":  "customer",
 		},
 	})
 }
 
-func issueUserToken(userID primitive.ObjectID, email, secret string, accessTTL time.Duration) (string, error) {
-	claims := jwt.MapClaims{
-		"userId": userID.Hex(),
-		"email":  email,
-		"exp":    time.Now().Add(accessTTL).Unix(),
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(secret))
-}
-
 type issuedTokens struct {
-	AccessToken    string
-	RefreshToken   string
-	RefreshTokenID primitive.ObjectID
-	ExpiresIn      int64
+	AccessToken      string
+	RefreshToken     string
+	RefreshTokenID   primitive.ObjectID
+	RefreshTokenHash string
+	FamilyID         string
+	ExpiresIn        int64
 }
 
 func issueTokens(c *gin.Context, db *mongo.Database, userID primitive.ObjectID, email, role, secret string, accessTTL, refreshTTL time.Duration) (*issuedTokens, error) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	tokens, err := issueTokensWithFamily(ctx, db, userID, email, role, "customers", "", secret, accessTTL, refreshTTL)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Oturum anahtarı üretilemedi."})
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func issueTokensWithFamily(
+	ctx context.Context,
+	db *mongo.Database,
+	userID primitive.ObjectID,
+	email, role, sourceCollection, familyID, secret string,
+	accessTTL, refreshTTL time.Duration,
+) (*issuedTokens, error) {
 	now := time.Now()
+	if role == "" || role == "user" {
+		role = "customer"
+	}
+	if accessTTL <= 0 {
+		accessTTL = 20 * time.Minute
+	}
+	if refreshTTL <= 0 {
+		refreshTTL = 7 * 24 * time.Hour
+	}
+
+	accessJTI := generateRandomHex(16)
 	claims := jwt.MapClaims{
-		"sub":    userID.Hex(),
-		"userId": userID.Hex(),
-		"role":   role,
-		"email":  email,
-		"exp":    now.Add(accessTTL).Unix(),
+		"sub":      userID.Hex(),
+		"userId":   userID.Hex(),
+		"role":     role,
+		"email":    email,
+		"tokenUse": "access",
+		"jti":      accessJTI,
+		"iat":      now.Unix(),
+		"exp":      now.Add(accessTTL).Unix(),
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	accessToken, err := token.SignedString([]byte(secret))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "token generation failed"})
 		return nil, err
 	}
 
 	plainRefresh := generateRefreshString()
 	if plainRefresh == "" {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "token generation failed"})
 		return nil, errors.New("could not generate refresh token")
 	}
 	hashed := hashToken(plainRefresh)
-
-	refresh := models.RefreshToken{
-		UserID:    userID,
-		TokenHash: hashed,
-		ExpiresAt: now.Add(refreshTTL),
-		Revoked:   false,
-		CreatedAt: now,
+	refreshJTI := generateRandomHex(16)
+	if familyID == "" {
+		familyID = generateRandomHex(16)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	refresh := models.RefreshToken{
+		UserID:           userID,
+		TokenHash:        hashed,
+		JTI:              refreshJTI,
+		FamilyID:         familyID,
+		SourceCollection: sourceCollection,
+		ExpiresAt:        now.Add(refreshTTL),
+		Revoked:          false,
+		CreatedAt:        now,
+	}
 
 	res, err := db.Collection("refresh_tokens").InsertOne(ctx, refresh)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 		return nil, err
 	}
 
-	refreshID := res.InsertedID.(primitive.ObjectID)
+	refreshID, _ := res.InsertedID.(primitive.ObjectID)
 	return &issuedTokens{
-		AccessToken:    accessToken,
-		RefreshToken:   plainRefresh,
-		RefreshTokenID: refreshID,
-		ExpiresIn:      int64(accessTTL.Seconds()),
+		AccessToken:      accessToken,
+		RefreshToken:     plainRefresh,
+		RefreshTokenID:   refreshID,
+		RefreshTokenHash: hashed,
+		FamilyID:         familyID,
+		ExpiresIn:        int64(accessTTL.Seconds()),
 	}, nil
 }
 
@@ -588,7 +882,11 @@ func hashToken(token string) string {
 }
 
 func generateRefreshString() string {
-	buf := make([]byte, 32)
+	return generateRandomHex(32)
+}
+
+func generateRandomHex(numBytes int) string {
+	buf := make([]byte, numBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return ""
 	}

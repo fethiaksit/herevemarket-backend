@@ -1,38 +1,24 @@
 package config
 
-import (
-	"log"
-	"os"
-	"strconv"
-)
-
 type Env struct {
+	Environment           string
 	MongoURI              string
 	DBName                string
 	JWTSecret             string
+	RefreshTokenSecret    string
 	AccessTokenTTLMinutes int
 	RefreshTokenTTLDays   int
 }
 
 func LoadEnv() Env {
-	accessTTL, _ := strconv.Atoi(getEnv("ACCESS_TOKEN_TTL", "20"))
-	refreshTTL, _ := strconv.Atoi(getEnv("REFRESH_TOKEN_TTL", "7"))
-
+	Load()
 	return Env{
-		MongoURI:              getEnv("MONGO_URI", ""),
-		DBName:                getEnv("DB_NAME", "heremarket"),
-		JWTSecret:             getEnv("JWT_SECRET", ""),
-		AccessTokenTTLMinutes: accessTTL,
-		RefreshTokenTTLDays:   refreshTTL,
+		Environment:           AppEnv.Environment,
+		MongoURI:              AppEnv.MongoURI,
+		DBName:                AppEnv.DBName,
+		JWTSecret:             AppEnv.JWTSecret,
+		RefreshTokenSecret:    AppEnv.RefreshTokenSecret,
+		AccessTokenTTLMinutes: int(AppEnv.AccessTokenTTL.Minutes()),
+		RefreshTokenTTLDays:   int(AppEnv.RefreshTokenTTL.Hours() / 24),
 	}
-}
-
-func getEnv(key, fallback string) string {
-	if value, ok := os.LookupEnv(key); ok {
-		return value
-	}
-	if fallback == "" {
-		log.Fatalf("ENV %s is required", key)
-	}
-	return fallback
 }

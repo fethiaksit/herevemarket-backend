@@ -7,11 +7,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/crypto/bcrypt"
-
-	"backend/internal/models"
 )
 
 type AdminLoginRequest struct {
@@ -21,6 +18,15 @@ type AdminLoginRequest struct {
 
 func AdminLogin(db *mongo.Database, jwtSecret string, accessTTL, refreshTTL time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı bağlantısı kurulamadı."})
+			return
+		}
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE", "message": "Veritabanı servisi geçici olarak kullanılamıyor."})
+			return
+		}
+
 		var req AdminLoginRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
@@ -33,36 +39,28 @@ func AdminLogin(db *mongo.Database, jwtSecret string, accessTTL, refreshTTL time
 			return
 		}
 
-		// 🔴 ESKİ: admins collection
-		// ✅ YENİ: customers + role=admin
-		var admin models.Customer
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if len([]byte(req.Password)) > MaxBcryptPasswordBytes {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		err := db.Collection("customers").FindOne(
-			ctx,
-			bson.M{
-				"email": email,
-				"role":  "admin",
-			},
-		).Decode(&admin)
-
-		if err != nil {
+		account, err := findAccountByEmail(ctx, db, email)
+		if err != nil || account == nil || account.Role != "admin" || !account.IsActive {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 			return
 		}
 
-		// 🔑 Şifre kontrolü (Customer’daki HASH ile)
-		if err := bcrypt.CompareHashAndPassword(
-			[]byte(admin.PasswordHash),
-			[]byte(req.Password),
-		); err != nil {
+		if err := bcrypt.CompareHashAndPassword([]byte(account.PasswordHash), []byte(req.Password)); err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 			return
 		}
 
-		tokens, err := issueTokens(c, db, admin.ID, admin.Email, "admin", jwtSecret, accessTTL, refreshTTL)
+		tokens, err := issueTokensWithFamily(ctx, db, account.ID, account.Email, "admin", account.Collection, "", jwtSecret, accessTTL, refreshTTL)
 		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
 			return
 		}
 

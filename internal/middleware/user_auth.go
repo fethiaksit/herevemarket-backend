@@ -1,64 +1,62 @@
 package middleware
 
 import (
-	"log"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-// UserAuth validates user JWT tokens and injects the userId into the context.
+// ExtractUserIDFromClaims consistently extracts the user's ObjectID from either `userId` or `sub`.
+func ExtractUserIDFromClaims(claims map[string]interface{}) (primitive.ObjectID, error) {
+	var rawID string
+	if uid, ok := claims["userId"].(string); ok && strings.TrimSpace(uid) != "" {
+		rawID = strings.TrimSpace(uid)
+	} else if sub, ok := claims["sub"].(string); ok && strings.TrimSpace(sub) != "" {
+		rawID = strings.TrimSpace(sub)
+	}
+	if rawID == "" {
+		return primitive.NilObjectID, http.ErrNoCookie
+	}
+	return primitive.ObjectIDFromHex(rawID)
+}
+
+// UserAuth validates user JWT tokens (requiring HS256) and injects userId and userRole into context.
 func UserAuth(secret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		raw := strings.TrimSpace(c.GetHeader("Authorization"))
 		if raw == "" {
-			log.Println("[AUTH] [ERROR] missing token")
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing token"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing token", "message": "Giriş yapmanız gerekmektedir."})
 			return
 		}
 
-		parts := strings.Split(raw, " ")
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-			log.Println("[AUTH] [ERROR] invalid token format")
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+		parts := strings.SplitN(raw, " ", 2)
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || strings.TrimSpace(parts[1]) == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token", "message": "Geçersiz oturum anahtarı."})
 			return
 		}
 
-		token, err := jwt.Parse(parts[1], func(t *jwt.Token) (interface{}, error) {
-			return []byte(secret), nil
-		})
-		if err != nil || !token.Valid {
-			log.Println("[AUTH] [ERROR] token validation failed:", err)
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-			return
-		}
-
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok {
-			log.Println("[AUTH] [ERROR] token claims invalid")
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-			return
-		}
-
-		userIDValue, ok := claims["userId"].(string)
-		if !ok || strings.TrimSpace(userIDValue) == "" {
-			log.Println("[AUTH] [ERROR] userId claim missing")
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-			return
-		}
-
-		userID, err := primitive.ObjectIDFromHex(userIDValue)
+		claims, err := ParseAndValidateHS256Token(strings.TrimSpace(parts[1]), secret)
 		if err != nil {
-			log.Println("[AUTH] [ERROR] invalid userId claim")
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized", "message": "Oturum süreniz doldu veya geçersiz."})
 			return
 		}
 
-		log.Println("[AUTH] [INFO] user token validated")
+		userID, err := ExtractUserIDFromClaims(claims)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized", "message": "Geçersiz kullanıcı kimliği."})
+			return
+		}
+
+		role, _ := claims["role"].(string)
+		if role == "" {
+			role = "customer"
+		}
+
 		c.Set("userId", userID)
+		c.Set("userRole", role)
+		c.Set("claims", claims)
 		c.Next()
 	}
 }

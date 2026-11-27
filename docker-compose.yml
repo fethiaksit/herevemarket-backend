@@ -1,11 +1,48 @@
 version: "3.9"
 
 services:
+  mongo:
+    image: mongo:7.0
+    container_name: herevemarket-mongo-local
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "127.0.0.1:27017:27017"
+    restart: unless-stopped
+    volumes:
+      - mongo_local_data:/data/db
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--eval",
+          "try { rs.status().ok } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]}).ok }",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   api:
     image: herevemarket-backend:latest
     container_name: herevemarket-backend
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: ${PORT:-8080}
+      MONGO_URI: ${MONGO_URI:-mongodb://127.0.0.1:27017/herevemarket_dev?replicaSet=rs0}
+      DB_NAME: ${DB_NAME:-herevemarket_dev}
+      JWT_SECRET: ${JWT_SECRET:-dev_only_local_jwt_secret_minimum_32_characters_long}
+      REFRESH_TOKEN_SECRET: ${REFRESH_TOKEN_SECRET:-dev_only_local_refresh_secret_minimum_32_chars_long}
+      ACCESS_TOKEN_TTL_MIN: ${ACCESS_TOKEN_TTL_MIN:-15}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
     volumes:
       - /var/lib/herevemarket/uploads:/app/public/uploads
+
+volumes:
+  mongo_local_data:

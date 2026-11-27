@@ -9,9 +9,57 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+func GetPublicProductByID(db *mongo.Database) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		const route = "GET /products/:id"
+		defer handlePanic(c, route)
+
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			respondWithError(c, http.StatusServiceUnavailable, route, "database unavailable")
+			return
+		}
+
+		id, err := primitive.ObjectIDFromHex(strings.TrimSpace(c.Param("id")))
+		if err != nil {
+			respondWithError(c, http.StatusBadRequest, route, "invalid id")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+
+		var raw bson.M
+		err = db.Collection("products").FindOne(
+			ctx,
+			bson.M{
+				"_id":       id,
+				"isActive":  bson.M{"$ne": false},
+				"isDeleted": bson.M{"$ne": true},
+			},
+		).Decode(&raw)
+		if err == mongo.ErrNoDocuments {
+			respondWithError(c, http.StatusNotFound, route, "product not found")
+			return
+		}
+		if err != nil {
+			respondWithError(c, http.StatusInternalServerError, route, "db error")
+			return
+		}
+
+		product, err := normalizeProductDocument(raw)
+		if err != nil {
+			respondWithError(c, http.StatusInternalServerError, route, "decode error")
+			return
+		}
+
+		c.JSON(http.StatusOK, product)
+	}
+}
 
 /*
 GET /products

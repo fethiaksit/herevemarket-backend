@@ -2,14 +2,32 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
+
+func isDatabaseUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, mongo.ErrClientDisconnected) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "server selection error") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "topology is closed") ||
+		strings.Contains(msg, "client is disconnected") ||
+		strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "no reachable servers")
+}
 
 func handlePanic(c *gin.Context, route string) {
 	if r := recover(); r != nil {

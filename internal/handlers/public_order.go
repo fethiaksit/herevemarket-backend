@@ -1,23 +1,34 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
+	"backend/internal/middleware"
 	"backend/internal/models"
+)
+
+const (
+	maxOrderItemQuantity    = 50
+	idempotencyLockDuration = 30 * time.Second
+	idempotencyTTLDuration  = 24 * time.Hour
 )
 
 /* =========================
@@ -25,20 +36,22 @@ import (
 ========================= */
 
 type createOrderItemRequest struct {
-	ProductID string   `json:"productId" binding:"required"`
+	ProductID string   `json:"productId"`
 	Name      string   `json:"name"`
 	Price     *float64 `json:"price"`
-	Quantity  int      `json:"quantity" binding:"required"`
+	Quantity  int      `json:"quantity"`
 }
 
 type createOrderCustomerRequest struct {
-	Title  string `json:"title" binding:"required"`
-	Detail string `json:"detail" binding:"required"`
-	Note   string `json:"note"`
+	Title    string `json:"title"`
+	Detail   string `json:"detail"`
+	Note     string `json:"note"`
+	Phone    string `json:"phone"`
+	FullName string `json:"fullName"`
 }
 
 type createOrderPaymentMethodRequest struct {
-	ID    string `json:"id" binding:"required"`
+	ID    string `json:"id"`
 	Label string `json:"label"`
 }
 
@@ -71,10 +84,64 @@ func (p *createOrderPaymentMethodRequest) UnmarshalJSON(data []byte) error {
 }
 
 type createOrderRequest struct {
-	Items         []createOrderItemRequest         `json:"items" binding:"required"`
-	TotalPrice    float64                          `json:"totalPrice"`
-	Customer      *createOrderCustomerRequest      `json:"customer" binding:"required"`
-	PaymentMethod *createOrderPaymentMethodRequest `json:"paymentMethod" binding:"required"`
+	Items          []createOrderItemRequest         `json:"items"`
+	TotalPrice     float64                          `json:"totalPrice"`
+	Customer       *createOrderCustomerRequest      `json:"customer"`
+	GuestInfo      *createOrderCustomerRequest      `json:"guestInfo"`
+	Address        *createOrderCustomerRequest      `json:"address"`
+	PaymentMethod  *createOrderPaymentMethodRequest `json:"paymentMethod"`
+	IdempotencyKey string                           `json:"idempotencyKey"`
+}
+
+var forbiddenCardFields = []string{
+	"cardNumber",
+	"card_number",
+	"cvv",
+	"cvc",
+	"expiry",
+	"expiryDate",
+	"expiry_date",
+	"pan",
+	"cardDetails",
+	"card_details",
+}
+
+func containsForbiddenCardFields(value interface{}) (string, bool) {
+	switch typed := value.(type) {
+	case map[string]interface{}:
+		for k, v := range typed {
+			for _, forbidden := range forbiddenCardFields {
+				if strings.EqualFold(strings.TrimSpace(k), forbidden) {
+					return k, true
+				}
+			}
+			if foundKey, ok := containsForbiddenCardFields(v); ok {
+				return foundKey, true
+			}
+		}
+	case []interface{}:
+		for _, elem := range typed {
+			if foundKey, ok := containsForbiddenCardFields(elem); ok {
+				return foundKey, true
+			}
+		}
+	}
+	return "", false
+}
+
+func toKurus(amount float64) (int64, error) {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return 0, errors.New("invalid product price")
+	}
+	kurus := int64(math.Round(amount * 100))
+	if kurus <= 0 {
+		return 0, errors.New("invalid product price")
+	}
+	return kurus, nil
+}
+
+func fromKurus(kurus int64) float64 {
+	return math.Round(float64(kurus)) / 100.0
 }
 
 /* =========================
@@ -91,81 +158,124 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 			return
 		}
 
-		var req createOrderRequest
-		rawBody, readErr := io.ReadAll(c.Request.Body)
+		rawBody, readErr := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
 		if readErr != nil {
-			respondOrderError(c, http.StatusBadRequest, "Unable to read request body")
+			respondOrderErrorWithCode(c, http.StatusBadRequest, "INVALID_BODY", "Unable to read request body")
 			return
 		}
-		c.Request.Body = io.NopCloser(bytes.NewBuffer(rawBody))
-		if err := c.ShouldBindJSON(&req); err != nil {
-			log.Printf("[ORDER] [DEBUG] invalid order payload: %s", strings.TrimSpace(string(rawBody)))
-			respondOrderError(c, http.StatusBadRequest, "Invalid JSON format or missing required fields")
+
+		// 1. Inspect raw JSON for forbidden raw card data before processing
+		var rawJSON map[string]interface{}
+		if err := json.Unmarshal(rawBody, &rawJSON); err != nil {
+			respondOrderErrorWithCode(c, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON format or missing required fields")
 			return
 		}
-		log.Printf("[ORDER] [DEBUG] received order payload: %s", strings.TrimSpace(string(rawBody)))
+		if badField, hasCardField := containsForbiddenCardFields(rawJSON); hasCardField {
+			respondOrderErrorWithCode(
+				c,
+				http.StatusBadRequest,
+				"INSECURE_CARD_PAYLOAD",
+				fmt.Sprintf("Raw payment card field %q is not accepted. Only cash or door POS card payment is supported.", badField),
+			)
+			return
+		}
+
+		var req createOrderRequest
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			respondOrderErrorWithCode(c, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON format or missing required fields")
+			return
+		}
+
+		// Normalize customer info from customer, guestInfo, or address
+		normalizeOrderCustomer(&req)
 
 		if validationErr := validateCreateOrderRequest(req); validationErr != nil {
-			respondOrderError(c, http.StatusBadRequest, validationErr.Error())
+			respondOrderErrorWithCode(c, http.StatusBadRequest, "VALIDATION_ERROR", validationErr.Error())
 			return
 		}
 
 		userID, err := userIDFromHeader(c.GetHeader("Authorization"), jwtSecret)
 		if err != nil {
 			log.Println("[ORDER] [ERROR] token validation failed:", err)
-			respondOrderError(c, http.StatusUnauthorized, "unauthorized")
+			respondOrderErrorWithCode(c, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
 			return
 		}
 
-		resolvedItems, err := resolveOrderItems(c.Request.Context(), db, req.Items)
+		aggregatedItems, err := aggregateOrderItems(req.Items)
 		if err != nil {
-			var stockErr outOfStockError
-			if errors.As(err, &stockErr) {
-				respondOrderError(c, http.StatusBadRequest, "Stok yetersiz")
-				return
-			}
-			var notFoundErr productNotFoundError
-			if errors.As(err, &notFoundErr) {
-				respondOrderError(c, http.StatusBadRequest, "Ürün bulunamadı")
-				return
-			}
-			respondOrderError(c, http.StatusBadRequest, err.Error())
+			respondOrderErrorWithCode(c, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 			return
 		}
 
-		order, err := buildOrderFromResolvedItems(req, resolvedItems)
-		if err != nil {
-			respondOrderError(c, http.StatusBadRequest, err.Error())
+		idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+		if idempotencyKey == "" {
+			idempotencyKey = strings.TrimSpace(c.GetHeader("X-Idempotency-Key"))
+		}
+		if idempotencyKey == "" {
+			idempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+		}
+		if len(idempotencyKey) > 128 {
+			respondOrderErrorWithCode(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key cannot exceed 128 characters")
 			return
 		}
-		order.UserID = userID
 
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		idempotencyScope := buildIdempotencyScope(userID, req.Customer)
+		requestHash := computeOrderRequestHash(idempotencyScope, aggregatedItems, req.PaymentMethod.ID, req.Customer)
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 		defer cancel()
+
+		// 2. Pre-claim or replay persistent idempotency key
+		if idempotencyKey != "" {
+			replayed, handled := claimOrReplayIdempotency(ctx, c, db, idempotencyScope, idempotencyKey, requestHash)
+			if handled {
+				return
+			}
+			_ = replayed
+		}
 
 		session, err := db.Client().StartSession()
 		if err != nil {
-			respondOrderError(c, http.StatusInternalServerError, "db error")
+			if idempotencyKey != "" {
+				releasePendingIdempotency(ctx, db, idempotencyScope, idempotencyKey)
+			}
+			respondOrderErrorWithCode(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "database unavailable")
 			return
 		}
 		defer session.EndSession(ctx)
 
-		var orderID primitive.ObjectID
+		var createdOrder models.Order
+		var responsePayload gin.H
+
 		_, err = session.WithTransaction(ctx, func(sessCtx mongo.SessionContext) (interface{}, error) {
-			for _, item := range order.Items {
+			resolvedItems := make([]models.OrderItem, 0, len(aggregatedItems))
+			var subtotalKurus int64
+			var discountKurus int64
+			var totalKurus int64
+
+			for _, reqItem := range aggregatedItems {
+				productID, err := primitive.ObjectIDFromHex(reqItem.ProductID)
+				if err != nil {
+					return nil, validationError{Message: "invalid productId"}
+				}
+
 				var rawProduct bson.M
-				err := db.Collection("products").FindOne(
+				err = db.Collection("products").FindOne(
 					sessCtx,
 					bson.M{
-						"_id":       item.ProductID,
+						"_id":       productID,
 						"isDeleted": bson.M{"$ne": true},
 					},
 				).Decode(&rawProduct)
 				if err == mongo.ErrNoDocuments {
-					return nil, productNotFoundError{ProductID: item.ProductID}
+					return nil, productNotFoundError{ProductID: productID}
 				}
 				if err != nil {
 					return nil, err
+				}
+
+				if isActiveVal, exists := rawProduct["isActive"]; exists && !parseLooseBool(isActiveVal) {
+					return nil, productNotFoundError{ProductID: productID}
 				}
 
 				product, err := normalizeProductDocument(rawProduct)
@@ -173,19 +283,36 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 					return nil, err
 				}
 
-				if product.Stock < item.Quantity {
+				baseKurus, err := toKurus(product.Price)
+				if err != nil {
+					return nil, validationError{Message: "invalid product price in catalog"}
+				}
+
+				unitKurus := baseKurus
+				if product.SaleEnabled {
+					saleKurus, err := toKurus(product.SalePrice)
+					if err != nil || saleKurus >= baseKurus {
+						return nil, validationError{Message: "invalid campaign price for product"}
+					}
+					unitKurus = saleKurus
+				}
+
+				if product.Stock < reqItem.Quantity {
 					return nil, outOfStockError{
-						ProductID: item.ProductID,
+						ProductID: productID,
 						Available: product.Stock,
-						Requested: item.Quantity,
+						Requested: reqItem.Quantity,
 					}
 				}
+
+				// Conditional atomic stock deduction inside the transaction
 				filter := bson.M{
-					"_id":       item.ProductID,
+					"_id":       productID,
 					"isDeleted": bson.M{"$ne": true},
-					"stock":     bson.M{"$gte": item.Quantity},
+					"isActive":  bson.M{"$ne": false},
+					"stock":     bson.M{"$gte": reqItem.Quantity},
 				}
-				update := bson.M{"$inc": bson.M{"stock": -item.Quantity}}
+				update := bson.M{"$inc": bson.M{"stock": -reqItem.Quantity}}
 
 				res, err := db.Collection("products").UpdateOne(sessCtx, filter, update)
 				if err != nil {
@@ -193,131 +320,455 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 				}
 				if res.MatchedCount == 0 {
 					return nil, outOfStockError{
-						ProductID: item.ProductID,
+						ProductID: productID,
 						Available: product.Stock,
-						Requested: item.Quantity,
+						Requested: reqItem.Quantity,
 					}
 				}
+
+				qty64 := int64(reqItem.Quantity)
+				lineBaseKurus := baseKurus * qty64
+				lineTotalKurus := unitKurus * qty64
+				lineDiscountKurus := lineBaseKurus - lineTotalKurus
+
+				subtotalKurus += lineBaseKurus
+				discountKurus += lineDiscountKurus
+				totalKurus += lineTotalKurus
+
+				unitPriceFloat := fromKurus(unitKurus)
+				lineTotalFloat := fromKurus(lineTotalKurus)
+
+				resolvedItems = append(resolvedItems, models.OrderItem{
+					ProductID:      productID,
+					Name:           strings.TrimSpace(product.Name),
+					Price:          unitPriceFloat,
+					UnitPrice:      unitPriceFloat,
+					TotalLinePrice: lineTotalFloat,
+					Quantity:       reqItem.Quantity,
+				})
 			}
-			res, err := db.Collection("orders").InsertOne(sessCtx, order)
-			if err != nil {
+
+			now := time.Now()
+			newOrderID := primitive.NewObjectID()
+			createdOrder = models.Order{
+				ID:               newOrderID,
+				UserID:           userID,
+				IsGuest:          userID == nil,
+				IdempotencyKey:   idempotencyKey,
+				IdempotencyScope: idempotencyScope,
+				RequestHash:      requestHash,
+				Items:            resolvedItems,
+				Subtotal:         fromKurus(subtotalKurus),
+				Discount:         fromKurus(discountKurus),
+				Total:            fromKurus(totalKurus),
+				TotalPrice:       fromKurus(totalKurus),
+				Customer: models.OrderCustomer{
+					Title:    strings.TrimSpace(req.Customer.Title),
+					Detail:   strings.TrimSpace(req.Customer.Detail),
+					Note:     strings.TrimSpace(req.Customer.Note),
+					Phone:    strings.TrimSpace(req.Customer.Phone),
+					FullName: strings.TrimSpace(req.Customer.FullName),
+				},
+				PaymentMethod: req.PaymentMethod.ID,
+				Status:        "pending",
+				StockRestored: false,
+				CreatedAt:     now,
+			}
+
+			if _, err := db.Collection("orders").InsertOne(sessCtx, createdOrder); err != nil {
 				return nil, err
 			}
-			if id, ok := res.InsertedID.(primitive.ObjectID); ok {
-				orderID = id
+
+			responsePayload = buildCreateOrderResponse(createdOrder, false)
+
+			if idempotencyKey != "" {
+				_, err = db.Collection("idempotency_keys").UpdateOne(
+					sessCtx,
+					bson.M{"scope": idempotencyScope, "key": idempotencyKey},
+					bson.M{
+						"$set": bson.M{
+							"status":         "completed",
+							"orderId":        createdOrder.ID,
+							"responseStatus": http.StatusCreated,
+							"responseBody":   map[string]interface{}(responsePayload),
+							"updatedAt":      now,
+						},
+					},
+				)
+				if err != nil {
+					return nil, err
+				}
 			}
+
 			return nil, nil
 		})
+
 		if err != nil {
+			if idempotencyKey != "" {
+				// Check if a concurrent worker or retry committed the order
+				if mongo.IsDuplicateKeyError(err) {
+					if replayed := tryReplayCompletedOrder(ctx, c, db, idempotencyScope, idempotencyKey, requestHash); replayed {
+						return
+					}
+				}
+				releasePendingIdempotency(ctx, db, idempotencyScope, idempotencyKey)
+			}
+
 			var stockErr outOfStockError
 			if errors.As(err, &stockErr) {
-				respondOrderError(c, http.StatusBadRequest, "Stok yetersiz")
+				respondOrderErrorWithCode(c, http.StatusBadRequest, "OUT_OF_STOCK", "Stok yetersiz")
 				return
 			}
 			var notFoundErr productNotFoundError
 			if errors.As(err, &notFoundErr) {
-				respondOrderError(c, http.StatusBadRequest, "Ürün bulunamadı")
+				respondOrderErrorWithCode(c, http.StatusBadRequest, "PRODUCT_NOT_FOUND", "Ürün bulunamadı")
 				return
 			}
-			respondOrderError(c, http.StatusInternalServerError, "db error")
+			var valErr validationError
+			if errors.As(err, &valErr) {
+				respondOrderErrorWithCode(c, http.StatusBadRequest, "VALIDATION_ERROR", valErr.Message)
+				return
+			}
+			if isDatabaseUnavailableError(err) {
+				respondOrderErrorWithCode(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "database unavailable")
+				return
+			}
+			respondOrderErrorWithCode(c, http.StatusInternalServerError, "ORDER_CREATE_FAILED", "db error")
 			return
-		}
-
-		if !orderID.IsZero() {
-			order.ID = orderID
 		}
 
 		if userID != nil {
 			log.Println("[ORDER] [INFO] order created for user:", userID.Hex())
 		} else {
-			log.Println("[ORDER] [INFO] guest order created")
+			log.Println("[ORDER] [INFO] guest order created:", createdOrder.ID.Hex())
 		}
 
-		c.JSON(http.StatusCreated, gin.H{
-			"orderId": order.ID.Hex(),
-			"message": "order created",
-		})
+		c.JSON(http.StatusCreated, responsePayload)
 	}
 }
 
-/* =========================
-   BUILD ORDER
-========================= */
+func buildCreateOrderResponse(order models.Order, idempotentReplay bool) gin.H {
+	itemCount := 0
+	for _, item := range order.Items {
+		itemCount += item.Quantity
+	}
+	resp := gin.H{
+		"id":            order.ID.Hex(),
+		"orderId":       order.ID.Hex(),
+		"status":        order.Status,
+		"totalPrice":    order.TotalPrice,
+		"paymentMethod": order.PaymentMethod,
+		"items":         order.Items,
+		"customer":      order.Customer,
+		"createdAt":     order.CreatedAt,
+		"summary": gin.H{
+			"subtotal":  order.Subtotal,
+			"discount":  order.Discount,
+			"total":     order.Total,
+			"itemCount": itemCount,
+			"isGuest":   order.IsGuest,
+		},
+		"message": "order created",
+	}
+	if idempotentReplay {
+		resp["idempotentReplay"] = true
+	}
+	return resp
+}
 
-func resolveOrderItems(ctx context.Context, db *mongo.Database, reqItems []createOrderItemRequest) ([]models.OrderItem, error) {
-	if len(reqItems) == 0 {
-		return nil, errors.New("at least one item is required")
+func claimOrReplayIdempotency(
+	ctx context.Context,
+	c *gin.Context,
+	db *mongo.Database,
+	scope string,
+	key string,
+	requestHash string,
+) (bool, bool) {
+	now := time.Now()
+	newRec := models.IdempotencyRecord{
+		ID:          primitive.NewObjectID(),
+		Key:         key,
+		Scope:       scope,
+		RequestHash: requestHash,
+		Status:      "pending",
+		LockedUntil: now.Add(idempotencyLockDuration),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		ExpiresAt:   now.Add(idempotencyTTLDuration),
 	}
 
-	items := make([]models.OrderItem, 0, len(reqItems))
-	for _, item := range reqItems {
-		productID, err := primitive.ObjectIDFromHex(item.ProductID)
-		if err != nil {
+	_, err := db.Collection("idempotency_keys").InsertOne(ctx, newRec)
+	if err == nil {
+		return false, false
+	}
+
+	if !mongo.IsDuplicateKeyError(err) {
+		respondOrderErrorWithCode(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "database unavailable")
+		return false, true
+	}
+
+	var existing models.IdempotencyRecord
+	findErr := db.Collection("idempotency_keys").FindOne(ctx, bson.M{"scope": scope, "key": key}).Decode(&existing)
+	if findErr != nil {
+		respondOrderErrorWithCode(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "database unavailable")
+		return false, true
+	}
+
+	if existing.RequestHash != requestHash {
+		respondOrderErrorWithCode(
+			c,
+			http.StatusConflict,
+			"IDEMPOTENCY_CONFLICT",
+			"Idempotency-Key was already used with a different order payload",
+		)
+		return false, true
+	}
+
+	if existing.Status == "completed" && len(existing.ResponseBody) > 0 {
+		savedPayload := make(map[string]interface{}, len(existing.ResponseBody)+1)
+		for k, v := range existing.ResponseBody {
+			savedPayload[k] = v
+		}
+		savedPayload["idempotentReplay"] = true
+		status := existing.ResponseStatus
+		if status == 0 {
+			status = http.StatusCreated
+		}
+		c.JSON(status, savedPayload)
+		return true, true
+	}
+
+	// Check if an order document already exists for this scope+key (crash recovery)
+	if replayed := tryReplayCompletedOrder(ctx, c, db, scope, key, requestHash); replayed {
+		return true, true
+	}
+
+	// If pending and lock is still active, reject concurrent duplicate
+	if existing.Status == "pending" && existing.LockedUntil.After(now) {
+		respondOrderErrorWithCode(
+			c,
+			http.StatusConflict,
+			"IDEMPOTENCY_IN_PROGRESS",
+			"An order with this Idempotency-Key is currently being processed",
+		)
+		return false, true
+	}
+
+	// Stale pending record (process crashed before completion): atomically take over the lock
+	res := db.Collection("idempotency_keys").FindOneAndUpdate(
+		ctx,
+		bson.M{
+			"_id":         existing.ID,
+			"requestHash": requestHash,
+			"status":      "pending",
+			"lockedUntil": bson.M{"$lte": now},
+		},
+		bson.M{
+			"$set": bson.M{
+				"lockedUntil": now.Add(idempotencyLockDuration),
+				"updatedAt":   now,
+			},
+		},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	)
+	if res.Err() != nil {
+		if replayed := tryReplayCompletedOrder(ctx, c, db, scope, key, requestHash); replayed {
+			return true, true
+		}
+		respondOrderErrorWithCode(
+			c,
+			http.StatusConflict,
+			"IDEMPOTENCY_IN_PROGRESS",
+			"An order with this Idempotency-Key is currently being processed",
+		)
+		return false, true
+	}
+
+	return false, false
+}
+
+func tryReplayCompletedOrder(
+	ctx context.Context,
+	c *gin.Context,
+	db *mongo.Database,
+	scope string,
+	key string,
+	requestHash string,
+) bool {
+	var existingOrder models.Order
+	err := db.Collection("orders").FindOne(ctx, bson.M{
+		"idempotencyScope": scope,
+		"idempotencyKey":   key,
+	}).Decode(&existingOrder)
+	if err != nil {
+		return false
+	}
+
+	if existingOrder.RequestHash != "" && existingOrder.RequestHash != requestHash {
+		respondOrderErrorWithCode(
+			c,
+			http.StatusConflict,
+			"IDEMPOTENCY_CONFLICT",
+			"Idempotency-Key was already used with a different order payload",
+		)
+		return true
+	}
+
+	payload := buildCreateOrderResponse(existingOrder, true)
+	_, _ = db.Collection("idempotency_keys").UpdateOne(
+		ctx,
+		bson.M{"scope": scope, "key": key},
+		bson.M{
+			"$set": bson.M{
+				"status":         "completed",
+				"orderId":        existingOrder.ID,
+				"responseStatus": http.StatusCreated,
+				"responseBody":   map[string]interface{}(payload),
+				"updatedAt":      time.Now(),
+			},
+		},
+	)
+	c.JSON(http.StatusCreated, payload)
+	return true
+}
+
+func releasePendingIdempotency(ctx context.Context, db *mongo.Database, scope, key string) {
+	if key == "" {
+		return
+	}
+	_, _ = db.Collection("idempotency_keys").DeleteOne(ctx, bson.M{
+		"scope":  scope,
+		"key":    key,
+		"status": "pending",
+	})
+}
+
+func buildIdempotencyScope(userID *primitive.ObjectID, customer *createOrderCustomerRequest) string {
+	if userID != nil && !userID.IsZero() {
+		return "user:" + userID.Hex()
+	}
+	guestIdentifier := "anonymous"
+	if customer != nil {
+		if phone := strings.TrimSpace(customer.Phone); phone != "" {
+			guestIdentifier = strings.ToLower(phone)
+		} else if title := strings.TrimSpace(customer.Title); title != "" {
+			guestIdentifier = strings.ToLower(title)
+		}
+	}
+	return "guest:" + guestIdentifier
+}
+
+func computeOrderRequestHash(
+	scope string,
+	items []createOrderItemRequest,
+	paymentMethodID string,
+	customer *createOrderCustomerRequest,
+) string {
+	type canonicalItem struct {
+		ProductID string `json:"productId"`
+		Quantity  int    `json:"quantity"`
+	}
+	canonItems := make([]canonicalItem, 0, len(items))
+	for _, it := range items {
+		canonItems = append(canonItems, canonicalItem{
+			ProductID: strings.TrimSpace(it.ProductID),
+			Quantity:  it.Quantity,
+		})
+	}
+	sort.Slice(canonItems, func(i, j int) bool {
+		return canonItems[i].ProductID < canonItems[j].ProductID
+	})
+
+	var title, detail, note, phone string
+	if customer != nil {
+		title = strings.TrimSpace(customer.Title)
+		detail = strings.TrimSpace(customer.Detail)
+		note = strings.TrimSpace(customer.Note)
+		phone = strings.TrimSpace(customer.Phone)
+	}
+
+	payload := struct {
+		Scope         string          `json:"scope"`
+		PaymentMethod string          `json:"paymentMethod"`
+		Title         string          `json:"title"`
+		Detail        string          `json:"detail"`
+		Note          string          `json:"note"`
+		Phone         string          `json:"phone"`
+		Items         []canonicalItem `json:"items"`
+	}{
+		Scope:         scope,
+		PaymentMethod: strings.TrimSpace(paymentMethodID),
+		Title:         title,
+		Detail:        detail,
+		Note:          note,
+		Phone:         phone,
+		Items:         canonItems,
+	}
+
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeOrderCustomer(req *createOrderRequest) {
+	if req.Customer == nil && req.GuestInfo != nil {
+		req.Customer = req.GuestInfo
+	}
+	if req.Customer == nil && req.Address != nil {
+		req.Customer = req.Address
+	}
+	if req.Customer != nil {
+		if strings.TrimSpace(req.Customer.Title) == "" && strings.TrimSpace(req.Customer.FullName) != "" {
+			req.Customer.Title = strings.TrimSpace(req.Customer.FullName)
+		}
+		if strings.TrimSpace(req.Customer.Detail) == "" && req.Address != nil && strings.TrimSpace(req.Address.Detail) != "" {
+			req.Customer.Detail = strings.TrimSpace(req.Address.Detail)
+		}
+	}
+}
+
+func aggregateOrderItems(items []createOrderItemRequest) ([]createOrderItemRequest, error) {
+	if len(items) == 0 {
+		return nil, errors.New("items array must not be empty")
+	}
+
+	order := make([]string, 0, len(items))
+	byID := make(map[string]createOrderItemRequest, len(items))
+
+	for _, item := range items {
+		pid := strings.TrimSpace(item.ProductID)
+		if pid == "" {
+			return nil, errors.New("productId is required for each item")
+		}
+		if _, err := primitive.ObjectIDFromHex(pid); err != nil {
 			return nil, errors.New("invalid productId")
 		}
-
 		if item.Quantity <= 0 {
-			return nil, errors.New("quantity must be greater than zero")
+			return nil, errors.New("quantity must be greater than zero for each item")
+		}
+		if item.Quantity > maxOrderItemQuantity {
+			return nil, fmt.Errorf("quantity cannot exceed %d per item", maxOrderItemQuantity)
 		}
 
-		var rawProduct bson.M
-		err = db.Collection("products").FindOne(
-			ctx,
-			bson.M{"_id": productID, "isDeleted": bson.M{"$ne": true}},
-		).Decode(&rawProduct)
-		if err == mongo.ErrNoDocuments {
-			return nil, productNotFoundError{ProductID: productID}
+		if existing, exists := byID[pid]; exists {
+			newQty := existing.Quantity + item.Quantity
+			if newQty > maxOrderItemQuantity {
+				return nil, fmt.Errorf("quantity cannot exceed %d per item", maxOrderItemQuantity)
+			}
+			existing.Quantity = newQty
+			byID[pid] = existing
+		} else {
+			item.ProductID = pid
+			byID[pid] = item
+			order = append(order, pid)
 		}
-		if err != nil {
-			return nil, err
-		}
-
-		product, err := normalizeProductDocument(rawProduct)
-		if err != nil {
-			return nil, err
-		}
-
-		if product.Stock < item.Quantity {
-			return nil, outOfStockError{ProductID: productID, Available: product.Stock, Requested: item.Quantity}
-		}
-
-		unitPrice := effectiveProductPrice(product.Price, product.SaleEnabled, product.SalePrice)
-		items = append(items, models.OrderItem{
-			ProductID: productID,
-			Name:      strings.TrimSpace(product.Name),
-			Price:     unitPrice,
-			Quantity:  item.Quantity,
-		})
 	}
 
-	return items, nil
-}
-
-func buildOrderFromResolvedItems(req createOrderRequest, items []models.OrderItem) (models.Order, error) {
-	if req.PaymentMethod == nil {
-		return models.Order{}, errors.New("paymentMethod is required")
+	result := make([]createOrderItemRequest, 0, len(order))
+	for _, pid := range order {
+		result = append(result, byID[pid])
 	}
-	if req.Customer == nil {
-		return models.Order{}, errors.New("customer is required")
-	}
-
-	if req.PaymentMethod.ID != "cash" && req.PaymentMethod.ID != "card" {
-		return models.Order{}, errors.New("invalid payment method")
-	}
-
-	var total float64
-	for _, item := range items {
-		total += item.Price * float64(item.Quantity)
-	}
-
-	return models.Order{
-		Items:         items,
-		TotalPrice:    total,
-		Customer:      models.OrderCustomer(*req.Customer),
-		PaymentMethod: req.PaymentMethod.ID,
-		Status:        "pending",
-		CreatedAt:     time.Now(),
-	}, nil
+	return result, nil
 }
 
 func validateCreateOrderRequest(req createOrderRequest) error {
@@ -332,16 +783,23 @@ func validateCreateOrderRequest(req createOrderRequest) error {
 		if item.Quantity <= 0 {
 			return errors.New("quantity must be greater than zero for each item")
 		}
-		if item.Price == nil || *item.Price <= 0 {
-			return errors.New("price must be greater than zero for each item")
+		if item.Quantity > maxOrderItemQuantity {
+			return fmt.Errorf("quantity cannot exceed %d per item", maxOrderItemQuantity)
+		}
+		if item.Price != nil && (math.IsNaN(*item.Price) || math.IsInf(*item.Price, 0) || *item.Price < 0) {
+			return errors.New("invalid item price")
 		}
 	}
 
 	if req.PaymentMethod == nil {
 		return errors.New("paymentMethod is required")
 	}
-	if strings.TrimSpace(req.PaymentMethod.ID) == "" {
+	pmID := strings.TrimSpace(req.PaymentMethod.ID)
+	if pmID == "" {
 		return errors.New("paymentMethod id is required")
+	}
+	if pmID != "cash" && pmID != "card" {
+		return errors.New("invalid payment method: must be 'cash' or 'card'")
 	}
 
 	if req.Customer == nil {
@@ -358,10 +816,19 @@ func validateCreateOrderRequest(req createOrderRequest) error {
 }
 
 func respondOrderError(c *gin.Context, status int, message string) {
-	c.AbortWithStatusJSON(status, gin.H{
+	respondOrderErrorWithCode(c, status, "", message)
+}
+
+func respondOrderErrorWithCode(c *gin.Context, status int, code string, message string) {
+	payload := gin.H{
 		"success": false,
+		"error":   message,
 		"message": message,
-	})
+	}
+	if code != "" {
+		payload["code"] = code
+	}
+	c.AbortWithStatusJSON(status, payload)
 }
 
 func userIDFromHeader(header, secret string) (*primitive.ObjectID, error) {
@@ -370,29 +837,21 @@ func userIDFromHeader(header, secret string) (*primitive.ObjectID, error) {
 		return nil, nil
 	}
 
-	parts := strings.Split(raw, " ")
+	parts := strings.SplitN(raw, " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
 		return nil, errors.New("invalid token format")
 	}
 
-	token, err := jwt.Parse(parts[1], func(t *jwt.Token) (interface{}, error) {
-		return []byte(secret), nil
-	})
-	if err != nil || !token.Valid {
-		return nil, errors.New("invalid token")
+	claims, err := middleware.ParseAndValidateHS256Token(strings.TrimSpace(parts[1]), secret)
+	if err != nil {
+		return nil, err
 	}
 
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errors.New("invalid token claims")
+	if tokenUse, _ := claims["tokenUse"].(string); tokenUse == "refresh" {
+		return nil, errors.New("refresh token cannot be used as access token")
 	}
 
-	userIDValue, ok := claims["userId"].(string)
-	if !ok || strings.TrimSpace(userIDValue) == "" {
-		return nil, errors.New("userId claim missing")
-	}
-
-	userID, err := primitive.ObjectIDFromHex(userIDValue)
+	userID, err := middleware.ExtractUserIDFromClaims(claims)
 	if err != nil {
 		return nil, errors.New("invalid userId")
 	}
@@ -416,4 +875,12 @@ type productNotFoundError struct {
 
 func (e productNotFoundError) Error() string {
 	return "product not found"
+}
+
+type validationError struct {
+	Message string
+}
+
+func (e validationError) Error() string {
+	return e.Message
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -35,130 +34,180 @@ type updateMeRequest struct {
 
 func GetMe(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		userID, ok := c.Get("userId")
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
+
+		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[AUTH] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
+		userID := userIDValue.(primitive.ObjectID)
 
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			log.Println("[AUTH] [ERROR] get me failed:", err)
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
+
+		addresses := account.Addresses
+		if addresses == nil {
+			addresses = []models.Address{}
+		}
 
 		c.JSON(http.StatusOK, gin.H{
-			"id":        user.ID.Hex(),
-			"email":     user.Email,
-			"name":      user.Name,
-			"phone":     user.Phone,
-			"addresses": user.Addresses,
-			"createdAt": user.CreatedAt,
-			"updatedAt": user.UpdatedAt,
+			"id":        account.ID.Hex(),
+			"email":     account.Email,
+			"name":      account.Name,
+			"firstName": account.FirstName,
+			"lastName":  account.LastName,
+			"phone":     account.Phone,
+			"role":      account.Role,
+			"addresses": addresses,
+			"createdAt": account.CreatedAt,
+			"updatedAt": account.UpdatedAt,
 		})
 	}
 }
 
 func UpdateMe(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		userID, ok := c.Get("userId")
-		if !ok {
-			log.Println("[AUTH] [ERROR] userId missing in context")
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
 			return
 		}
 
+		userIDValue, ok := c.Get("userId")
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		userID := userIDValue.(primitive.ObjectID)
+
 		var req updateMeRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			log.Println("[AUTH] [ERROR] invalid update me body:", err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 			return
 		}
 
 		name := strings.TrimSpace(req.Name)
 		phone := strings.TrimSpace(req.Phone)
-		if name == "" || phone == "" || len(name) > 100 || len(phone) > 32 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		if name == "" || len(name) > 100 || len(phone) > 32 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body", "message": "Geçerli bir ad soyad giriniz."})
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
+			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+			return
+		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
 			return
 		}
 
 		updatedAt := time.Now()
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-		defer cancel()
-
-		result, err := db.Collection("users").UpdateByID(ctx, userID, bson.M{
-			"$set": bson.M{
-				"name":      name,
-				"phone":     phone,
-				"updatedAt": updatedAt,
-			},
-		})
-		if err != nil {
-			log.Println("[AUTH] [ERROR] update me failed:", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-			return
+		updateFields := bson.M{
+			"name":      name,
+			"phone":     phone,
+			"updatedAt": updatedAt,
 		}
-
-		if result.MatchedCount == 0 {
-			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-			return
-		}
-
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			if err == mongo.ErrNoDocuments {
-				c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-				return
+		if account.Collection == "customers" {
+			parts := strings.Fields(name)
+			if len(parts) > 1 {
+				updateFields["firstName"] = parts[0]
+				updateFields["lastName"] = strings.Join(parts[1:], " ")
+			} else {
+				updateFields["firstName"] = name
 			}
+		}
 
-			log.Println("[AUTH] [ERROR] get updated me failed:", err)
+		if _, err := db.Collection(account.Collection).UpdateByID(ctx, userID, bson.M{"$set": updateFields}); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
+		}
+
+		addresses := account.Addresses
+		if addresses == nil {
+			addresses = []models.Address{}
 		}
 
 		c.JSON(http.StatusOK, gin.H{
-			"id":        user.ID.Hex(),
-			"email":     user.Email,
-			"name":      user.Name,
-			"phone":     user.Phone,
-			"updatedAt": user.UpdatedAt,
+			"id":        account.ID.Hex(),
+			"email":     account.Email,
+			"name":      name,
+			"phone":     phone,
+			"role":      account.Role,
+			"addresses": addresses,
+			"updatedAt": updatedAt,
 		})
 	}
 }
 
 func GetUserAddresses(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		userID, ok := c.Get("userId")
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
+		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[ADDRESS] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
+		userID := userIDValue.(primitive.ObjectID)
 
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			log.Println("[ADDRESS] [ERROR] get addresses failed:", err)
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 
-		c.JSON(http.StatusOK, gin.H{"addresses": user.Addresses})
+		addresses := account.Addresses
+		if addresses == nil {
+			addresses = []models.Address{}
+		}
+
+		c.JSON(http.StatusOK, gin.H{"addresses": addresses})
 	}
 }
 
 func CreateUserAddress(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[ADDRESS] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -166,59 +215,78 @@ func CreateUserAddress(db *mongo.Database) gin.HandlerFunc {
 
 		var req addressRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			log.Println("[ADDRESS] [ERROR] invalid address body:", err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+			return
+		}
+
+		title := strings.TrimSpace(req.Title)
+		detail := strings.TrimSpace(req.Detail)
+		if title == "" || detail == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "VALIDATION_ERROR", "message": "Adres başlığı ve detayı zorunludur."})
 			return
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			log.Println("[ADDRESS] [ERROR] user not found:", err)
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 
-		if req.IsDefault {
-			for i := range user.Addresses {
-				user.Addresses[i].IsDefault = false
+		addresses := account.Addresses
+		if addresses == nil {
+			addresses = []models.Address{}
+		}
+
+		isDefault := req.IsDefault || len(addresses) == 0
+		if isDefault {
+			for i := range addresses {
+				addresses[i].IsDefault = false
 			}
 		}
 
 		addressID, err := newAddressID()
 		if err != nil {
-			log.Println("[ADDRESS] [ERROR] address id generation failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "address id generation failed"})
 			return
 		}
 
 		address := models.Address{
 			ID:        addressID,
-			Title:     strings.TrimSpace(req.Title),
-			Detail:    strings.TrimSpace(req.Detail),
+			Title:     title,
+			Detail:    detail,
 			Note:      strings.TrimSpace(req.Note),
-			IsDefault: req.IsDefault,
+			IsDefault: isDefault,
 		}
 
-		user.Addresses = append(user.Addresses, address)
-		user.UpdatedAt = time.Now()
+		addresses = append(addresses, address)
 
-		_, err = db.Collection("users").UpdateByID(ctx, userID, bson.M{
+		_, err = db.Collection(account.Collection).UpdateByID(ctx, userID, bson.M{
 			"$set": bson.M{
-				"addresses": user.Addresses,
-				"updatedAt": user.UpdatedAt,
+				"addresses": addresses,
+				"updatedAt": time.Now(),
 			},
 		})
 		if err != nil {
-			log.Println("[ADDRESS] [ERROR] insert address failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
 		}
 
-		log.Println("[ADDRESS] [INFO] address created:", address.ID)
-		c.JSON(http.StatusCreated, gin.H{"address": address})
+		// Return both top-level Address fields (for mobile addresses.ts) and nested `address` (for legacy clients)
+		c.JSON(http.StatusCreated, gin.H{
+			"id":        address.ID,
+			"title":     address.Title,
+			"detail":    address.Detail,
+			"note":      address.Note,
+			"isDefault": address.IsDefault,
+			"address":   address,
+		})
 	}
 }
 
@@ -241,9 +309,12 @@ func newAddressID() (string, error) {
 
 func UpdateUserAddress(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[ADDRESS] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -251,7 +322,6 @@ func UpdateUserAddress(db *mongo.Database) gin.HandlerFunc {
 
 		var req addressRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			log.Println("[ADDRESS] [ERROR] invalid address body:", err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 			return
 		}
@@ -265,15 +335,18 @@ func UpdateUserAddress(db *mongo.Database) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			log.Println("[ADDRESS] [ERROR] user not found:", err)
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+			return
+		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
 			return
 		}
 
 		index := -1
-		for i, addr := range user.Addresses {
+		for i, addr := range account.Addresses {
 			if addr.ID == addressID {
 				index = i
 				break
@@ -285,39 +358,47 @@ func UpdateUserAddress(db *mongo.Database) gin.HandlerFunc {
 		}
 
 		if req.IsDefault {
-			for i := range user.Addresses {
-				user.Addresses[i].IsDefault = false
+			for i := range account.Addresses {
+				account.Addresses[i].IsDefault = false
 			}
 		}
 
-		user.Addresses[index].Title = strings.TrimSpace(req.Title)
-		user.Addresses[index].Detail = strings.TrimSpace(req.Detail)
-		user.Addresses[index].Note = strings.TrimSpace(req.Note)
-		user.Addresses[index].IsDefault = req.IsDefault
-		user.UpdatedAt = time.Now()
+		account.Addresses[index].Title = strings.TrimSpace(req.Title)
+		account.Addresses[index].Detail = strings.TrimSpace(req.Detail)
+		account.Addresses[index].Note = strings.TrimSpace(req.Note)
+		account.Addresses[index].IsDefault = req.IsDefault
 
-		_, err := db.Collection("users").UpdateByID(ctx, userID, bson.M{
+		_, err = db.Collection(account.Collection).UpdateByID(ctx, userID, bson.M{
 			"$set": bson.M{
-				"addresses": user.Addresses,
-				"updatedAt": user.UpdatedAt,
+				"addresses": account.Addresses,
+				"updatedAt": time.Now(),
 			},
 		})
 		if err != nil {
-			log.Println("[ADDRESS] [ERROR] update address failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
 		}
 
-		log.Println("[ADDRESS] [INFO] address updated:", addressID)
-		c.JSON(http.StatusOK, gin.H{"address": user.Addresses[index]})
+		updated := account.Addresses[index]
+		c.JSON(http.StatusOK, gin.H{
+			"id":        updated.ID,
+			"title":     updated.Title,
+			"detail":    updated.Detail,
+			"note":      updated.Note,
+			"isDefault": updated.IsDefault,
+			"address":   updated,
+		})
 	}
 }
 
 func DeleteUserAddress(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[ADDRESS] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -332,16 +413,19 @@ func DeleteUserAddress(db *mongo.Database) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			log.Println("[ADDRESS] [ERROR] user not found:", err)
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 
-		updated := make([]models.Address, 0, len(user.Addresses))
+		updated := make([]models.Address, 0, len(account.Addresses))
 		found := false
-		for _, addr := range user.Addresses {
+		for _, addr := range account.Addresses {
 			if addr.ID == addressID {
 				found = true
 				continue
@@ -353,29 +437,63 @@ func DeleteUserAddress(db *mongo.Database) gin.HandlerFunc {
 			return
 		}
 
-		user.UpdatedAt = time.Now()
-		_, err := db.Collection("users").UpdateByID(ctx, userID, bson.M{
+		_, err = db.Collection(account.Collection).UpdateByID(ctx, userID, bson.M{
 			"$set": bson.M{
 				"addresses": updated,
-				"updatedAt": user.UpdatedAt,
+				"updatedAt": time.Now(),
 			},
 		})
 		if err != nil {
-			log.Println("[ADDRESS] [ERROR] delete address failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
 		}
 
-		log.Println("[ADDRESS] [INFO] address deleted:", addressID)
-		c.JSON(http.StatusOK, gin.H{"message": "address deleted"})
+		c.JSON(http.StatusOK, gin.H{"message": "address deleted", "success": true})
 	}
+}
+
+func loadOrderedFavorites(ctx context.Context, db *mongo.Database, favoriteIDs []primitive.ObjectID) ([]models.Product, error) {
+	if len(favoriteIDs) == 0 {
+		return []models.Product{}, nil
+	}
+
+	cursor, err := db.Collection("products").Find(ctx, bson.M{
+		"_id":       bson.M{"$in": favoriteIDs},
+		"isDeleted": bson.M{"$ne": true},
+		"isActive":  bson.M{"$ne": false},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	products, err := decodeProducts(ctx, cursor)
+	if err != nil {
+		return nil, err
+	}
+
+	productByID := make(map[primitive.ObjectID]models.Product, len(products))
+	for _, product := range products {
+		productByID[product.ID] = product
+	}
+
+	ordered := make([]models.Product, 0, len(products))
+	for _, favoriteID := range favoriteIDs {
+		if product, exists := productByID[favoriteID]; exists {
+			ordered = append(ordered, product)
+		}
+	}
+	return ordered, nil
 }
 
 func GetUserFavorites(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[FAVORITE] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -384,46 +502,20 @@ func GetUserFavorites(db *mongo.Database) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var user models.User
-		if err := db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
-			log.Println("[FAVORITE] [ERROR] get favorites failed:", err)
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
-
-		if len(user.Favorites) == 0 {
-			c.JSON(http.StatusOK, gin.H{"data": []models.Product{}})
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
 			return
 		}
 
-		cursor, err := db.Collection("products").Find(ctx, bson.M{
-			"_id":       bson.M{"$in": user.Favorites},
-			"isDeleted": bson.M{"$ne": true},
-		})
+		ordered, err := loadOrderedFavorites(ctx, db, account.Favorites)
 		if err != nil {
-			log.Println("[FAVORITE] [ERROR] list favorites products failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
-		}
-		defer cursor.Close(ctx)
-
-		products, err := decodeProducts(ctx, cursor)
-		if err != nil {
-			log.Println("[FAVORITE] [ERROR] decode favorites products failed:", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-			return
-		}
-
-		productByID := make(map[primitive.ObjectID]models.Product, len(products))
-		for _, product := range products {
-			productByID[product.ID] = product
-		}
-
-		ordered := make([]models.Product, 0, len(products))
-		for _, favoriteID := range user.Favorites {
-			if product, exists := productByID[favoriteID]; exists {
-				ordered = append(ordered, product)
-			}
 		}
 
 		c.JSON(http.StatusOK, gin.H{"data": ordered})
@@ -432,9 +524,12 @@ func GetUserFavorites(db *mongo.Database) gin.HandlerFunc {
 
 func AddUserFavorite(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[FAVORITE] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -442,7 +537,6 @@ func AddUserFavorite(db *mongo.Database) gin.HandlerFunc {
 
 		var req favoriteRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			log.Println("[FAVORITE] [ERROR] invalid favorite body:", err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 			return
 		}
@@ -456,38 +550,57 @@ func AddUserFavorite(db *mongo.Database) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
+			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+			return
+		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
+
 		if err := db.Collection("products").FindOne(ctx, bson.M{
 			"_id":       productID,
 			"isDeleted": bson.M{"$ne": true},
+			"isActive":  bson.M{"$ne": false},
 		}).Err(); err != nil {
 			if err == mongo.ErrNoDocuments {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid productId"})
+				c.JSON(http.StatusNotFound, gin.H{"error": "product not found"})
 				return
 			}
-			log.Println("[FAVORITE] [ERROR] product lookup failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
 		}
 
-		_, err = db.Collection("users").UpdateByID(ctx, userID, bson.M{
+		_, err = db.Collection(account.Collection).UpdateByID(ctx, userID, bson.M{
 			"$addToSet": bson.M{"favorites": productID},
 			"$set":      bson.M{"updatedAt": time.Now()},
 		})
 		if err != nil {
-			log.Println("[FAVORITE] [ERROR] add favorite failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"message": "favorite updated"})
+		updatedAccount, _ := findAccountByID(ctx, db, userID)
+		var favIDs []primitive.ObjectID
+		if updatedAccount != nil {
+			favIDs = updatedAccount.Favorites
+		}
+		ordered, _ := loadOrderedFavorites(ctx, db, favIDs)
+
+		c.JSON(http.StatusOK, gin.H{"message": "favorite updated", "data": ordered})
 	}
 }
 
 func DeleteUserFavorite(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
+			return
+		}
 		userIDValue, ok := c.Get("userId")
 		if !ok {
-			log.Println("[FAVORITE] [ERROR] userId missing in context")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -502,29 +615,32 @@ func DeleteUserFavorite(db *mongo.Database) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		if err := db.Collection("products").FindOne(ctx, bson.M{
-			"_id":       productID,
-			"isDeleted": bson.M{"$ne": true},
-		}).Err(); err != nil {
-			if err == mongo.ErrNoDocuments {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid productId"})
-				return
-			}
-			log.Println("[FAVORITE] [ERROR] product lookup failed:", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		account, err := findAccountByID(ctx, db, userID)
+		if err == mongo.ErrNoDocuments {
+			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+			return
+		}
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SERVICE_UNAVAILABLE"})
 			return
 		}
 
-		_, err = db.Collection("users").UpdateByID(ctx, userID, bson.M{
+		_, err = db.Collection(account.Collection).UpdateByID(ctx, userID, bson.M{
 			"$pull": bson.M{"favorites": productID},
 			"$set":  bson.M{"updatedAt": time.Now()},
 		})
 		if err != nil {
-			log.Println("[FAVORITE] [ERROR] remove favorite failed:", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"message": "favorite updated"})
+		updatedAccount, _ := findAccountByID(ctx, db, userID)
+		var favIDs []primitive.ObjectID
+		if updatedAccount != nil {
+			favIDs = updatedAccount.Favorites
+		}
+		ordered, _ := loadOrderedFavorites(ctx, db, favIDs)
+
+		c.JSON(http.StatusOK, gin.H{"message": "favorite updated", "data": ordered})
 	}
 }

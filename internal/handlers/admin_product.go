@@ -617,7 +617,6 @@ func UpdateProduct(db *mongo.Database) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 			return
 		}
-		log.Println("UpdateProduct raw body:", string(body))
 
 		var raw map[string]interface{}
 		if err := json.Unmarshal(body, &raw); err != nil {

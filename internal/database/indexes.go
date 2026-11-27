@@ -17,12 +17,7 @@ func EnsureProductIndexes(db *mongo.Database) error {
 	indexes := db.Collection("products").Indexes()
 
 	for _, indexName := range []string{"barcode_unique"} {
-		_, err := indexes.DropOne(ctx, indexName)
-		if err != nil {
-			log.Printf("EnsureProductIndexes: warning dropping %s index: %v", indexName, err)
-		} else {
-			log.Printf("EnsureProductIndexes: dropped %s index", indexName)
-		}
+		_, _ = indexes.DropOne(ctx, indexName)
 	}
 
 	barcodeIndex := mongo.IndexModel{
@@ -45,27 +40,21 @@ func EnsureProductIndexes(db *mongo.Database) error {
 		Options: options.Index().SetName("product_search_text"),
 	}
 
-	log.Println("EnsureProductIndexes: creating barcode_index")
 	if _, err := indexes.CreateOne(ctx, barcodeIndex); err != nil {
-		log.Println("EnsureProductIndexes: barcode index error:", err)
+		log.Println("EnsureProductIndexes: barcode index warning:", err)
 		return err
 	}
-	log.Println("EnsureProductIndexes: barcode_index created")
 
-	log.Println("EnsureProductIndexes: creating product_search_text")
 	if _, err := indexes.CreateOne(ctx, searchTextIndex); err != nil {
-		log.Println("EnsureProductIndexes: search text index error:", err)
+		log.Println("EnsureProductIndexes: search text index warning:", err)
 		return err
 	}
-	log.Println("EnsureProductIndexes: product_search_text created")
 	return nil
 }
 
 func EnsureUserIndexes(db *mongo.Database) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	indexes := db.Collection("users").Indexes()
 
 	emailIndex := mongo.IndexModel{
 		Keys: bson.D{{Key: "email", Value: 1}},
@@ -74,13 +63,15 @@ func EnsureUserIndexes(db *mongo.Database) error {
 			SetUnique(true),
 	}
 
-	log.Println("EnsureUserIndexes: creating email_unique index")
-	_, err := indexes.CreateOne(ctx, emailIndex)
-	if err != nil {
-		log.Println("EnsureUserIndexes: email index error:", err)
+	if _, err := db.Collection("users").Indexes().CreateOne(ctx, emailIndex); err != nil {
+		log.Println("EnsureUserIndexes: users email index warning:", err)
 		return err
 	}
-	log.Println("EnsureUserIndexes: email_unique index created")
+
+	if _, err := db.Collection("customers").Indexes().CreateOne(ctx, emailIndex); err != nil {
+		log.Println("EnsureUserIndexes: customers email index warning:", err)
+	}
+
 	return nil
 }
 
@@ -90,40 +81,96 @@ func EnsureOrderIndexes(db *mongo.Database) error {
 
 	indexes := db.Collection("orders").Indexes()
 
-	userIDIndex := mongo.IndexModel{
-		Keys:    bson.D{{Key: "userId", Value: 1}},
-		Options: options.Index().SetName("userId_index"),
+	models := []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "userId", Value: 1}},
+			Options: options.Index().SetName("userId_index"),
+		},
+		{
+			Keys:    bson.D{{Key: "status", Value: 1}, {Key: "createdAt", Value: -1}},
+			Options: options.Index().SetName("status_createdAt_index"),
+		},
+		{
+			Keys:    bson.D{{Key: "createdAt", Value: -1}},
+			Options: options.Index().SetName("createdAt_desc_index"),
+		},
+		{
+			Keys: bson.D{{Key: "idempotencyScope", Value: 1}, {Key: "idempotencyKey", Value: 1}},
+			Options: options.Index().
+				SetName("order_idempotency_unique").
+				SetUnique(true).
+				SetPartialFilterExpression(bson.M{
+					"idempotencyKey":   bson.M{"$type": "string"},
+					"idempotencyScope": bson.M{"$type": "string"},
+				}),
+		},
 	}
 
-	statusCreatedAtIndex := mongo.IndexModel{
-		Keys:    bson.D{{Key: "status", Value: 1}, {Key: "createdAt", Value: -1}},
-		Options: options.Index().SetName("status_createdAt_index"),
+	for _, m := range models {
+		if _, err := indexes.CreateOne(ctx, m); err != nil {
+			log.Println("EnsureOrderIndexes warning:", err)
+			return err
+		}
+	}
+	return nil
+}
+
+func EnsureRefreshTokenIndexes(db *mongo.Database) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	indexes := db.Collection("refresh_tokens").Indexes()
+
+	models := []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "tokenHash", Value: 1}},
+			Options: options.Index().SetName("tokenHash_unique").SetUnique(true),
+		},
+		{
+			Keys:    bson.D{{Key: "userId", Value: 1}},
+			Options: options.Index().SetName("userId_index"),
+		},
+		{
+			Keys:    bson.D{{Key: "familyId", Value: 1}},
+			Options: options.Index().SetName("familyId_index"),
+		},
+		{
+			Keys:    bson.D{{Key: "expiresAt", Value: 1}},
+			Options: options.Index().SetName("expiresAt_ttl").SetExpireAfterSeconds(0),
+		},
 	}
 
-	createdAtIndex := mongo.IndexModel{
-		Keys:    bson.D{{Key: "createdAt", Value: -1}},
-		Options: options.Index().SetName("createdAt_desc_index"),
+	for _, m := range models {
+		if _, err := indexes.CreateOne(ctx, m); err != nil {
+			log.Println("EnsureRefreshTokenIndexes warning:", err)
+			return err
+		}
+	}
+	return nil
+}
+
+func EnsureIdempotencyIndexes(db *mongo.Database) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	indexes := db.Collection("idempotency_keys").Indexes()
+
+	models := []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "key", Value: 1}, {Key: "scope", Value: 1}},
+			Options: options.Index().SetName("key_scope_unique").SetUnique(true),
+		},
+		{
+			Keys:    bson.D{{Key: "expiresAt", Value: 1}},
+			Options: options.Index().SetName("idempotency_expiresAt_ttl").SetExpireAfterSeconds(0),
+		},
 	}
 
-	log.Println("EnsureOrderIndexes: creating userId_index index")
-	_, err := indexes.CreateOne(ctx, userIDIndex)
-	if err != nil {
-		log.Println("EnsureOrderIndexes: userId index error:", err)
-		return err
+	for _, m := range models {
+		if _, err := indexes.CreateOne(ctx, m); err != nil {
+			log.Println("EnsureIdempotencyIndexes warning:", err)
+			return err
+		}
 	}
-	log.Println("EnsureOrderIndexes: userId_index index created")
-	log.Println("EnsureOrderIndexes: creating status_createdAt_index index")
-	if _, err := indexes.CreateOne(ctx, statusCreatedAtIndex); err != nil {
-		log.Println("EnsureOrderIndexes: status/createdAt index error:", err)
-		return err
-	}
-	log.Println("EnsureOrderIndexes: status_createdAt_index index created")
-
-	log.Println("EnsureOrderIndexes: creating createdAt_desc_index index")
-	if _, err := indexes.CreateOne(ctx, createdAtIndex); err != nil {
-		log.Println("EnsureOrderIndexes: createdAt index error:", err)
-		return err
-	}
-	log.Println("EnsureOrderIndexes: createdAt_desc_index index created")
 	return nil
 }

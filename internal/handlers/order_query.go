@@ -19,25 +19,96 @@ import (
 )
 
 var validOrderStatuses = map[string]struct{}{
-	"pending":   {},
-	"approved":  {},
-	"cancelled": {},
-	"delivered": {},
+	"pending":    {},
+	"approved":   {},
+	"processing": {},
+	"shipped":    {},
+	"cancelled":  {},
+	"delivered":  {},
+}
+
+var allowedOrderTransitions = map[string]map[string]bool{
+	"pending": {
+		"pending":    true,
+		"approved":   true,
+		"processing": true,
+		"shipped":    true,
+		"delivered":  true,
+		"cancelled":  true,
+	},
+	"approved": {
+		"approved":   true,
+		"processing": true,
+		"shipped":    true,
+		"delivered":  true,
+		"cancelled":  true,
+	},
+	"processing": {
+		"processing": true,
+		"shipped":    true,
+		"delivered":  true,
+		"cancelled":  true,
+	},
+	"shipped": {
+		"shipped":   true,
+		"delivered": true,
+		"cancelled": true,
+	},
+	"delivered": {
+		"delivered": true,
+	},
+	"cancelled": {
+		"cancelled": true,
+	},
+}
+
+func isValidOrderStatusTransition(fromStatus, toStatus string) bool {
+	from := strings.ToLower(strings.TrimSpace(fromStatus))
+	to := strings.ToLower(strings.TrimSpace(toStatus))
+	if from == "" {
+		from = "pending"
+	}
+	allowed, ok := allowedOrderTransitions[from]
+	if !ok {
+		return false
+	}
+	return allowed[to]
+}
+
+type errOrderDeliveredCannotCancel struct{}
+
+func (errOrderDeliveredCannotCancel) Error() string {
+	return "delivered order cannot be cancelled"
+}
+
+type errInvalidOrderTransition struct {
+	From string
+	To   string
+}
+
+func (e errInvalidOrderTransition) Error() string {
+	return fmt.Sprintf("invalid status transition from %s to %s", e.From, e.To)
 }
 
 type adminOrderResponse struct {
 	ID            primitive.ObjectID   `json:"id" bson:"_id"`
 	OrderCode     string               `json:"orderCode"`
 	UserID        *primitive.ObjectID  `json:"userId,omitempty" bson:"userId"`
+	IsGuest       bool                 `json:"isGuest" bson:"isGuest"`
 	UserPhone     string               `json:"userPhone,omitempty"`
 	Address       *adminOrderAddress   `json:"address"`
 	Items         []models.OrderItem   `json:"items" bson:"items"`
+	Subtotal      float64              `json:"subtotal,omitempty" bson:"subtotal,omitempty"`
+	Discount      float64              `json:"discount,omitempty" bson:"discount,omitempty"`
+	Total         float64              `json:"total,omitempty" bson:"total,omitempty"`
 	TotalPrice    float64              `json:"totalPrice" bson:"totalPrice"`
 	Customer      models.OrderCustomer `json:"customer" bson:"customer"`
 	PaymentMethod string               `json:"paymentMethod" bson:"paymentMethod"`
 	Status        string               `json:"status" bson:"status"`
+	StockRestored bool                 `json:"stockRestored" bson:"stockRestored"`
 	CreatedAt     time.Time            `json:"createdAt" bson:"createdAt"`
 	UpdatedAt     *time.Time           `json:"updatedAt,omitempty" bson:"updatedAt,omitempty"`
+	CancelledAt   *time.Time           `json:"cancelledAt,omitempty" bson:"cancelledAt,omitempty"`
 }
 
 type adminOrderAddress struct {
@@ -59,12 +130,193 @@ type userPhoneRecord struct {
 type adminOrderUserRecord struct {
 	ID        primitive.ObjectID `bson:"_id"`
 	Name      string             `bson:"name"`
+	FullName  string             `bson:"fullName"`
 	Phone     string             `bson:"phone"`
 	Addresses []models.Address   `bson:"addresses"`
 }
 
+// CancelOrderTransactional atomically transitions an order to "cancelled" and restores product stock exactly once.
+func CancelOrderTransactional(
+	ctx context.Context,
+	db *mongo.Database,
+	orderID primitive.ObjectID,
+	ownerUserID *primitive.ObjectID,
+) (models.Order, bool, error) {
+	session, err := db.Client().StartSession()
+	if err != nil {
+		return models.Order{}, false, err
+	}
+	defer session.EndSession(ctx)
+
+	var finalOrder models.Order
+	var stockRestoredNow bool
+
+	_, err = session.WithTransaction(ctx, func(sessCtx mongo.SessionContext) (interface{}, error) {
+		baseFilter := bson.M{"_id": orderID}
+		if ownerUserID != nil {
+			baseFilter["userId"] = *ownerUserID
+		}
+
+		var current models.Order
+		if err := db.Collection("orders").FindOne(sessCtx, baseFilter).Decode(&current); err != nil {
+			return nil, err
+		}
+
+		currentStatus := strings.ToLower(strings.TrimSpace(current.Status))
+		if currentStatus == "delivered" {
+			return nil, errOrderDeliveredCannotCancel{}
+		}
+
+		// Idempotent return if already cancelled and stock already restored
+		if currentStatus == "cancelled" && current.StockRestored {
+			finalOrder = current
+			stockRestoredNow = false
+			return nil, nil
+		}
+
+		now := time.Now()
+		claimFilter := bson.M{
+			"_id":           orderID,
+			"status":        bson.M{"$ne": "delivered"},
+			"stockRestored": bson.M{"$ne": true},
+		}
+		if ownerUserID != nil {
+			claimFilter["userId"] = *ownerUserID
+		}
+
+		update := bson.M{
+			"$set": bson.M{
+				"status":        "cancelled",
+				"stockRestored": true,
+				"cancelledAt":   now,
+				"updatedAt":     now,
+			},
+		}
+
+		var claimed models.Order
+		err := db.Collection("orders").FindOneAndUpdate(
+			sessCtx,
+			claimFilter,
+			update,
+			options.FindOneAndUpdate().SetReturnDocument(options.After),
+		).Decode(&claimed)
+		if err != nil {
+			if errors.Is(err, mongo.ErrNoDocuments) {
+				// Re-check if another transaction just cancelled it
+				var latest models.Order
+				if findErr := db.Collection("orders").FindOne(sessCtx, baseFilter).Decode(&latest); findErr != nil {
+					return nil, findErr
+				}
+				if strings.ToLower(strings.TrimSpace(latest.Status)) == "delivered" {
+					return nil, errOrderDeliveredCannotCancel{}
+				}
+				if strings.ToLower(strings.TrimSpace(latest.Status)) == "cancelled" && latest.StockRestored {
+					finalOrder = latest
+					stockRestoredNow = false
+					return nil, nil
+				}
+			}
+			return nil, err
+		}
+
+		for _, item := range claimed.Items {
+			if item.Quantity <= 0 || item.ProductID.IsZero() {
+				continue
+			}
+			_, err := db.Collection("products").UpdateOne(
+				sessCtx,
+				bson.M{"_id": item.ProductID},
+				bson.M{"$inc": bson.M{"stock": item.Quantity}},
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		finalOrder = claimed
+		stockRestoredNow = true
+		return nil, nil
+	})
+
+	if err != nil {
+		return models.Order{}, false, err
+	}
+	return finalOrder, stockRestoredNow, nil
+}
+
+func CancelOrderHandler(db *mongo.Database) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		const route = "POST /orders/:id/cancel"
+		defer handlePanic(c, route)
+
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			respondWithError(c, http.StatusServiceUnavailable, route, "database unavailable")
+			return
+		}
+
+		orderID, err := primitive.ObjectIDFromHex(c.Param("id"))
+		if err != nil {
+			respondWithError(c, http.StatusBadRequest, route, "invalid id")
+			return
+		}
+
+		userIDVal, exists := c.Get("userId")
+		if !exists {
+			respondWithError(c, http.StatusUnauthorized, route, "unauthorized")
+			return
+		}
+		userID, ok := userIDVal.(primitive.ObjectID)
+		if !ok {
+			respondWithError(c, http.StatusUnauthorized, route, "unauthorized")
+			return
+		}
+
+		role, _ := c.Get("userRole")
+		var ownerFilter *primitive.ObjectID
+		if role != "admin" {
+			ownerFilter = &userID
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		defer cancel()
+
+		order, restored, err := CancelOrderTransactional(ctx, db, orderID, ownerFilter)
+		if err != nil {
+			if errors.Is(err, mongo.ErrNoDocuments) {
+				respondWithError(c, http.StatusNotFound, route, "order not found")
+				return
+			}
+			var deliveredErr errOrderDeliveredCannotCancel
+			if errors.As(err, &deliveredErr) {
+				respondOrderErrorWithCode(c, http.StatusConflict, "ORDER_ALREADY_DELIVERED", deliveredErr.Error())
+				return
+			}
+			if isDatabaseUnavailableError(err) {
+				respondWithError(c, http.StatusServiceUnavailable, route, "database unavailable")
+				return
+			}
+			respondWithError(c, http.StatusInternalServerError, route, "db error")
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"message":       "order cancelled",
+			"orderId":       order.ID.Hex(),
+			"status":        order.Status,
+			"stockRestored": order.StockRestored,
+			"restoredNow":   restored,
+			"data":          order,
+		})
+	}
+}
+
 func AdminGetOrders(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			respondWithError(c, http.StatusServiceUnavailable, "GET /admin/api/orders", "database unavailable")
+			return
+		}
+
 		page, limit, err := parsePaginationParams(c.Query("page"), c.Query("limit"))
 		if err != nil {
 			respondWithError(c, http.StatusBadRequest, "GET /admin/api/orders", err.Error())
@@ -98,7 +350,7 @@ func AdminGetOrders(db *mongo.Database) gin.HandlerFunc {
 		}
 		defer cursor.Close(ctx)
 
-		var orders []adminOrderResponse
+		orders := make([]adminOrderResponse, 0)
 		if err := cursor.All(ctx, &orders); err != nil {
 			respondWithError(c, http.StatusInternalServerError, "GET /admin/api/orders", "decode error")
 			return
@@ -126,6 +378,11 @@ func AdminGetOrders(db *mongo.Database) gin.HandlerFunc {
 
 func AdminGetOrderByID(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			respondWithError(c, http.StatusServiceUnavailable, "GET /admin/api/orders/:id", "database unavailable")
+			return
+		}
+
 		orderID, err := primitive.ObjectIDFromHex(c.Param("id"))
 		if err != nil {
 			respondWithError(c, http.StatusBadRequest, "GET /admin/api/orders/:id", "invalid id")
@@ -155,9 +412,15 @@ func AdminGetOrderByID(db *mongo.Database) gin.HandlerFunc {
 
 func AdminUpdateOrderStatus(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		const route = "PUT /admin/api/orders/:id/status"
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			respondWithError(c, http.StatusServiceUnavailable, route, "database unavailable")
+			return
+		}
+
 		orderID, err := primitive.ObjectIDFromHex(c.Param("id"))
 		if err != nil {
-			respondWithError(c, http.StatusBadRequest, "PUT /admin/api/orders/:id/status", "invalid id")
+			respondWithError(c, http.StatusBadRequest, route, "invalid id")
 			return
 		}
 
@@ -165,34 +428,71 @@ func AdminUpdateOrderStatus(db *mongo.Database) gin.HandlerFunc {
 			Status string `json:"status"`
 		}
 		if err := c.ShouldBindJSON(&payload); err != nil {
-			respondWithError(c, http.StatusBadRequest, "PUT /admin/api/orders/:id/status", "invalid payload")
+			respondWithError(c, http.StatusBadRequest, route, "invalid payload")
 			return
 		}
 
 		status := strings.ToLower(strings.TrimSpace(payload.Status))
 		if _, ok := validOrderStatuses[status]; !ok {
-			respondWithError(c, http.StatusBadRequest, "PUT /admin/api/orders/:id/status", "invalid status")
+			respondWithError(c, http.StatusBadRequest, route, "invalid status")
 			return
 		}
 
-		now := time.Now()
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 		defer cancel()
 
-		update := bson.M{"$set": bson.M{"status": status, "updatedAt": now}}
-		res, err := db.Collection("orders").UpdateOne(ctx, bson.M{"_id": orderID}, update)
-		if err != nil {
-			respondWithError(c, http.StatusInternalServerError, "PUT /admin/api/orders/:id/status", "db error")
-			return
-		}
-		if res.MatchedCount == 0 {
-			respondWithError(c, http.StatusNotFound, "PUT /admin/api/orders/:id/status", "order not found")
-			return
+		if status == "cancelled" {
+			_, _, cancelErr := CancelOrderTransactional(ctx, db, orderID, nil)
+			if cancelErr != nil {
+				if errors.Is(cancelErr, mongo.ErrNoDocuments) {
+					respondWithError(c, http.StatusNotFound, route, "order not found")
+					return
+				}
+				var deliveredErr errOrderDeliveredCannotCancel
+				if errors.As(cancelErr, &deliveredErr) {
+					respondOrderErrorWithCode(c, http.StatusConflict, "ORDER_ALREADY_DELIVERED", deliveredErr.Error())
+					return
+				}
+				respondWithError(c, http.StatusInternalServerError, route, "db error")
+				return
+			}
+		} else {
+			var existing models.Order
+			if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&existing); err != nil {
+				if errors.Is(err, mongo.ErrNoDocuments) {
+					respondWithError(c, http.StatusNotFound, route, "order not found")
+					return
+				}
+				respondWithError(c, http.StatusInternalServerError, route, "db error")
+				return
+			}
+
+			if !isValidOrderStatusTransition(existing.Status, status) {
+				respondOrderErrorWithCode(
+					c,
+					http.StatusConflict,
+					"INVALID_STATUS_TRANSITION",
+					fmt.Sprintf("cannot transition order from %s to %s", existing.Status, status),
+				)
+				return
+			}
+
+			now := time.Now()
+			update := bson.M{"$set": bson.M{"status": status, "updatedAt": now}}
+			res, err := db.Collection("orders").UpdateOne(ctx, bson.M{"_id": orderID}, update)
+			if err != nil {
+				respondWithError(c, http.StatusInternalServerError, route, "db error")
+				return
+			}
+			if res.MatchedCount == 0 {
+				respondWithError(c, http.StatusNotFound, route, "order not found")
+				return
+			}
 		}
 
 		var order adminOrderResponse
 		if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&order); err != nil {
-			respondWithError(c, http.StatusInternalServerError, "PUT /admin/api/orders/:id/status", "db error")
+			respondWithError(c, http.StatusInternalServerError, route, "db error")
 			return
 		}
 		orders := []adminOrderResponse{order}
@@ -232,24 +532,28 @@ func loadAdminOrderUsers(ctx context.Context, db *mongo.Database, orders []admin
 		return map[primitive.ObjectID]adminOrderUserRecord{}
 	}
 
-	cursor, err := db.Collection("users").Find(
-		ctx,
-		bson.M{"_id": bson.M{"$in": userIDs}},
-		options.Find().SetProjection(bson.M{"name": 1, "phone": 1, "addresses": 1}),
-	)
-	if err != nil {
-		return map[primitive.ObjectID]adminOrderUserRecord{}
-	}
-	defer cursor.Close(ctx)
-
-	var users []adminOrderUserRecord
-	if err := cursor.All(ctx, &users); err != nil {
-		return map[primitive.ObjectID]adminOrderUserRecord{}
-	}
-
-	userMap := make(map[primitive.ObjectID]adminOrderUserRecord, len(users))
-	for _, user := range users {
-		userMap[user.ID] = user
+	userMap := make(map[primitive.ObjectID]adminOrderUserRecord, len(userIDs))
+	for _, collName := range []string{"users", "customers"} {
+		cursor, err := db.Collection(collName).Find(
+			ctx,
+			bson.M{"_id": bson.M{"$in": userIDs}},
+			options.Find().SetProjection(bson.M{"name": 1, "fullName": 1, "phone": 1, "addresses": 1}),
+		)
+		if err != nil {
+			continue
+		}
+		var records []adminOrderUserRecord
+		if err := cursor.All(ctx, &records); err == nil {
+			for _, rec := range records {
+				if rec.Name == "" && rec.FullName != "" {
+					rec.Name = rec.FullName
+				}
+				if _, exists := userMap[rec.ID]; !exists {
+					userMap[rec.ID] = rec
+				}
+			}
+		}
+		cursor.Close(ctx)
 	}
 
 	return userMap
@@ -264,8 +568,8 @@ func buildAdminOrderAddress(order adminOrderResponse, userMap map[primitive.Obje
 	if order.Customer.Title != "" || order.Customer.Detail != "" || order.Customer.Note != "" {
 		return &adminOrderAddress{
 			Title:    order.Customer.Title,
-			Name:     user.Name,
-			Phone:    firstNonEmpty(order.UserPhone, user.Phone),
+			Name:     firstNonEmpty(order.Customer.FullName, user.Name),
+			Phone:    firstNonEmpty(order.Customer.Phone, order.UserPhone, user.Phone),
 			FullText: order.Customer.Detail,
 			Note:     order.Customer.Note,
 		}
@@ -340,24 +644,30 @@ func buildAdminOrdersFilter(ctx context.Context, db *mongo.Database, c *gin.Cont
 }
 
 func findUserIDsByPhone(ctx context.Context, db *mongo.Database, search string) ([]primitive.ObjectID, error) {
-	cursor, err := db.Collection("users").Find(ctx, bson.M{
-		"phone": bson.M{"$regex": primitive.Regex{Pattern: search, Options: "i"}},
-	}, options.Find().SetProjection(bson.M{"_id": 1}))
-	if err != nil {
-		return nil, err
-	}
-	defer cursor.Close(ctx)
+	seen := map[primitive.ObjectID]struct{}{}
+	ids := make([]primitive.ObjectID, 0)
 
-	var users []struct {
-		ID primitive.ObjectID `bson:"_id"`
-	}
-	if err := cursor.All(ctx, &users); err != nil {
-		return nil, err
-	}
-
-	ids := make([]primitive.ObjectID, 0, len(users))
-	for _, user := range users {
-		ids = append(ids, user.ID)
+	for _, collName := range []string{"users", "customers"} {
+		cursor, err := db.Collection(collName).Find(ctx, bson.M{
+			"phone": bson.M{"$regex": primitive.Regex{Pattern: search, Options: "i"}},
+		}, options.Find().SetProjection(bson.M{"_id": 1}))
+		if err != nil {
+			return nil, err
+		}
+		var records []struct {
+			ID primitive.ObjectID `bson:"_id"`
+		}
+		if err := cursor.All(ctx, &records); err != nil {
+			cursor.Close(ctx)
+			return nil, err
+		}
+		cursor.Close(ctx)
+		for _, rec := range records {
+			if _, ok := seen[rec.ID]; !ok {
+				seen[rec.ID] = struct{}{}
+				ids = append(ids, rec.ID)
+			}
+		}
 	}
 	return ids, nil
 }
@@ -373,6 +683,9 @@ func buildOrderCode(id primitive.ObjectID) string {
 func enrichAdminOrders(orders []adminOrderResponse) {
 	for i := range orders {
 		orders[i].OrderCode = buildOrderCode(orders[i].ID)
+		if orders[i].UserPhone == "" && orders[i].Customer.Phone != "" {
+			orders[i].UserPhone = orders[i].Customer.Phone
+		}
 	}
 }
 
@@ -398,20 +711,25 @@ func attachUserPhones(ctx context.Context, db *mongo.Database, orders []adminOrd
 		return
 	}
 
-	userCursor, err := db.Collection("users").Find(ctx, bson.M{"_id": bson.M{"$in": userIDs}}, options.Find().SetProjection(bson.M{"phone": 1}))
-	if err != nil {
-		return
-	}
-	defer userCursor.Close(ctx)
-
-	var users []userPhoneRecord
-	if err := userCursor.All(ctx, &users); err != nil {
-		return
-	}
-
-	phoneByUserID := make(map[primitive.ObjectID]string, len(users))
-	for _, user := range users {
-		phoneByUserID[user.ID] = user.Phone
+	phoneByUserID := make(map[primitive.ObjectID]string, len(userIDs))
+	for _, collName := range []string{"users", "customers"} {
+		userCursor, err := db.Collection(collName).Find(
+			ctx,
+			bson.M{"_id": bson.M{"$in": userIDs}},
+			options.Find().SetProjection(bson.M{"phone": 1}),
+		)
+		if err != nil {
+			continue
+		}
+		var users []userPhoneRecord
+		if err := userCursor.All(ctx, &users); err == nil {
+			for _, user := range users {
+				if _, exists := phoneByUserID[user.ID]; !exists && user.Phone != "" {
+					phoneByUserID[user.ID] = user.Phone
+				}
+			}
+		}
+		userCursor.Close(ctx)
 	}
 
 	for i := range orders {
@@ -424,6 +742,11 @@ func attachUserPhones(ctx context.Context, db *mongo.Database, orders []adminOrd
 
 func GetMyOrders(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if err := ensureDBConnection(c.Request.Context(), db); err != nil {
+			respondWithError(c, http.StatusServiceUnavailable, "GET /user/orders", "database unavailable")
+			return
+		}
+
 		userIDValue, exists := c.Get("userId")
 		if !exists {
 			respondWithError(c, http.StatusUnauthorized, "GET /user/orders", "unauthorized")
@@ -464,7 +787,7 @@ func GetMyOrders(db *mongo.Database) gin.HandlerFunc {
 		}
 		defer cursor.Close(ctx)
 
-		var orders []models.Order
+		orders := make([]models.Order, 0)
 		if err := cursor.All(ctx, &orders); err != nil {
 			respondWithError(c, http.StatusInternalServerError, "GET /user/orders", "decode error")
 			return
