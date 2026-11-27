@@ -840,3 +840,265 @@ func TestDatabaseDisconnectionReturns503(t *testing.T) {
 		t.Fatalf("expected 503 Service Unavailable on /orders when DB is disconnected, got %d", orderResp.Code)
 	}
 }
+
+// 16. Mobil Uygulama - Go Backend Tam Uçtan Uca (E2E) API Uyumluluk Doğrulaması (16 Akış)
+func TestMobileAppFullE2ECompatibilityFlow(t *testing.T) {
+	_, db, r := setupTestEnv(t)
+
+	// Seed 2 categories and 2 products (1 normal, 1 campaign + on sale)
+	catID := primitive.NewObjectID()
+	_, err := db.Collection("categories").InsertOne(context.Background(), bson.M{
+		"_id":       catID,
+		"name":      "Temel Gıda",
+		"isActive":  true,
+		"createdAt": time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("seed category failed: %v", err)
+	}
+
+	normalProdID := primitive.NewObjectID()
+	campaignProdID := primitive.NewObjectID()
+	_, err = db.Collection("products").InsertMany(context.Background(), []interface{}{
+		bson.M{
+			"_id":         normalProdID,
+			"name":        "Tam Yağlı Süt 1L",
+			"price":       45.00,
+			"saleEnabled": false,
+			"salePrice":   0.0,
+			"stock":       10,
+			"category":    []string{"Temel Gıda"},
+			"isActive":    true,
+			"isCampaign":  false,
+			"isDeleted":   false,
+			"createdAt":   time.Now(),
+		},
+		bson.M{
+			"_id":         campaignProdID,
+			"name":        "Sızma Zeytinyağı 1L",
+			"price":       350.00,
+			"saleEnabled": true,
+			"salePrice":   299.50,
+			"stock":       8,
+			"category":    []string{"Temel Gıda"},
+			"isActive":    true,
+			"isCampaign":  true,
+			"isDeleted":   false,
+			"createdAt":   time.Now(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed products failed: %v", err)
+	}
+
+	// 1) Ürün listeleme (sayfalı ve sayfasız) & tekil ürün detayı
+	prodsResp := performJSONRequest(r, http.MethodGet, "/products?page=1&limit=20", nil, nil)
+	if prodsResp.Code != http.StatusOK {
+		t.Fatalf("GET /products?page=1&limit=20 failed: %d", prodsResp.Code)
+	}
+	singleProdResp := performJSONRequest(r, http.MethodGet, "/products/"+campaignProdID.Hex(), nil, nil)
+	if singleProdResp.Code != http.StatusOK {
+		t.Fatalf("GET /products/:id failed: %d", singleProdResp.Code)
+	}
+
+	// 2) Kampanyalı ürünler (/products/campaign ve /products/campaigns)
+	campResp := performJSONRequest(r, http.MethodGet, "/products/campaign", nil, nil)
+	if campResp.Code != http.StatusOK {
+		t.Fatalf("GET /products/campaign failed: %d", campResp.Code)
+	}
+	var campData struct {
+		Data []models.Product `json:"data"`
+	}
+	_ = json.Unmarshal(campResp.Body.Bytes(), &campData)
+	if len(campData.Data) != 1 || campData.Data[0].ID != campaignProdID {
+		t.Fatalf("expected 1 campaign product, got %+v", campData.Data)
+	}
+
+	// 3) Kategoriler
+	catResp := performJSONRequest(r, http.MethodGet, "/categories", nil, nil)
+	if catResp.Code != http.StatusOK {
+		t.Fatalf("GET /categories failed: %d", catResp.Code)
+	}
+
+	// 4) Kayıt olma (mobil payload: { name, email, password })
+	regResp := performJSONRequest(r, http.MethodPost, "/auth/register", map[string]interface{}{
+		"name":     "Mobil Test Kullanıcı",
+		"email":    "mobil.e2e@example.com",
+		"password": "MobilPassword123!",
+	}, nil)
+	if regResp.Code != http.StatusCreated {
+		t.Fatalf("POST /auth/register failed: %d %s", regResp.Code, regResp.Body.String())
+	}
+
+	// 5) Giriş yapma
+	loginResp := performJSONRequest(r, http.MethodPost, "/auth/login", map[string]interface{}{
+		"email":    "mobil.e2e@example.com",
+		"password": "MobilPassword123!",
+	}, nil)
+	if loginResp.Code != http.StatusOK {
+		t.Fatalf("POST /auth/login failed: %d %s", loginResp.Code, loginResp.Body.String())
+	}
+	var loginData map[string]interface{}
+	_ = json.Unmarshal(loginResp.Body.Bytes(), &loginData)
+	accessToken := loginData["accessToken"].(string)
+	refreshToken := loginData["refreshToken"].(string)
+
+	// 6) Token yenileme
+	refreshResp := performJSONRequest(r, http.MethodPost, "/auth/refresh", map[string]interface{}{
+		"refreshToken": refreshToken,
+	}, nil)
+	if refreshResp.Code != http.StatusOK {
+		t.Fatalf("POST /auth/refresh failed: %d %s", refreshResp.Code, refreshResp.Body.String())
+	}
+	var refreshData map[string]interface{}
+	_ = json.Unmarshal(refreshResp.Body.Bytes(), &refreshData)
+	accessToken = refreshData["accessToken"].(string)
+	authHeader := map[string]string{"Authorization": "Bearer " + accessToken}
+
+	// 7) Profil görüntüleme ve düzenleme (GET /auth/me & PUT /auth/me)
+	putMeResp := performJSONRequest(r, http.MethodPut, "/auth/me", map[string]interface{}{
+		"name":  "Mobil Güncel İsim",
+		"phone": "05321234567",
+	}, authHeader)
+	if putMeResp.Code != http.StatusOK {
+		t.Fatalf("PUT /auth/me failed: %d %s", putMeResp.Code, putMeResp.Body.String())
+	}
+	getMeResp := performJSONRequest(r, http.MethodGet, "/auth/me", nil, authHeader)
+	if getMeResp.Code != http.StatusOK {
+		t.Fatalf("GET /auth/me failed: %d", getMeResp.Code)
+	}
+
+	// 8) Adres yönetimi (Ekleme, Listeleme, Güncelleme, Silme)
+	createAddr1 := performJSONRequest(r, http.MethodPost, "/user/addresses", map[string]interface{}{
+		"title":     "Ev Adresi",
+		"detail":    "Bağdat Cad. No:100 Kadıköy",
+		"note":      "Kat 3",
+		"isDefault": true,
+	}, authHeader)
+	if createAddr1.Code != http.StatusCreated {
+		t.Fatalf("POST /user/addresses failed: %d %s", createAddr1.Code, createAddr1.Body.String())
+	}
+	var addr1 map[string]interface{}
+	_ = json.Unmarshal(createAddr1.Body.Bytes(), &addr1)
+	addr1ID := addr1["id"].(string)
+
+	createAddr2 := performJSONRequest(r, http.MethodPost, "/user/addresses", map[string]interface{}{
+		"title":     "İş Adresi",
+		"detail":    "Levent No:20",
+		"isDefault": false,
+	}, authHeader)
+	var addr2 map[string]interface{}
+	_ = json.Unmarshal(createAddr2.Body.Bytes(), &addr2)
+	addr2ID := addr2["id"].(string)
+
+	updateAddr1 := performJSONRequest(r, http.MethodPut, "/user/addresses/"+addr1ID, map[string]interface{}{
+		"title":     "Ev Adresi (Güncel)",
+		"detail":    "Bağdat Cad. No:102 Kadıköy",
+		"note":      "Kat 4",
+		"isDefault": true,
+	}, authHeader)
+	if updateAddr1.Code != http.StatusOK {
+		t.Fatalf("PUT /user/addresses/:id failed: %d %s", updateAddr1.Code, updateAddr1.Body.String())
+	}
+
+	delAddr2 := performJSONRequest(r, http.MethodDelete, "/user/addresses/"+addr2ID, nil, authHeader)
+	if delAddr2.Code != http.StatusOK {
+		t.Fatalf("DELETE /user/addresses/:id failed: %d", delAddr2.Code)
+	}
+
+	listAddrs := performJSONRequest(r, http.MethodGet, "/user/addresses", nil, authHeader)
+	if listAddrs.Code != http.StatusOK {
+		t.Fatalf("GET /user/addresses failed: %d", listAddrs.Code)
+	}
+
+	// 9) Favoriler (Ekleme, Listeleme, Silme)
+	addFav := performJSONRequest(r, http.MethodPost, "/user/favorites", map[string]interface{}{
+		"productId": campaignProdID.Hex(),
+	}, authHeader)
+	if addFav.Code != http.StatusOK {
+		t.Fatalf("POST /user/favorites failed: %d %s", addFav.Code, addFav.Body.String())
+	}
+	getFavs := performJSONRequest(r, http.MethodGet, "/user/favorites", nil, authHeader)
+	if getFavs.Code != http.StatusOK {
+		t.Fatalf("GET /user/favorites failed: %d", getFavs.Code)
+	}
+	delFav := performJSONRequest(r, http.MethodDelete, "/user/favorites/"+campaignProdID.Hex(), nil, authHeader)
+	if delFav.Code != http.StatusOK {
+		t.Fatalf("DELETE /user/favorites/:productId failed: %d", delFav.Code)
+	}
+
+	// 10, 11 & 13) Sepet -> Üye siparişi + Kapıda Nakit Ödeme ("cash")
+	memberOrderResp := performJSONRequest(r, http.MethodPost, "/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"productId": normalProdID.Hex(), "name": "Tam Yağlı Süt 1L", "price": 45.0, "quantity": 2},
+			{"productId": campaignProdID.Hex(), "name": "Sızma Zeytinyağı 1L", "price": 299.5, "quantity": 1},
+		},
+		"customer": map[string]interface{}{
+			"title":  "Ev Adresi (Güncel)",
+			"detail": "Bağdat Cad. No:102 Kadıköy",
+			"note":   "Kat 4",
+		},
+		"paymentMethod": map[string]interface{}{
+			"id":    "cash",
+			"label": "Kapıda Nakit",
+		},
+	}, map[string]string{
+		"Authorization":   "Bearer " + accessToken,
+		"Idempotency-Key": "e2e-member-order-key-1",
+	})
+	if memberOrderResp.Code != http.StatusCreated {
+		t.Fatalf("member order creation failed: %d %s", memberOrderResp.Code, memberOrderResp.Body.String())
+	}
+	var memberOrderData map[string]interface{}
+	_ = json.Unmarshal(memberOrderResp.Body.Bytes(), &memberOrderData)
+	memberOrderID := memberOrderData["id"].(string)
+	if memberOrderData["totalPrice"].(float64) != 389.50 {
+		t.Fatalf("expected member order totalPrice 389.50, got %v", memberOrderData["totalPrice"])
+	}
+
+	// 12 & 14) Misafir siparişi + Kapıda Kart ile Ödeme ("card")
+	guestOrderResp := performJSONRequest(r, http.MethodPost, "/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"productId": normalProdID.Hex(), "name": "Tam Yağlı Süt 1L", "price": 45.0, "quantity": 1},
+		},
+		"customer": map[string]interface{}{
+			"title":  "Misafir Ev",
+			"detail": "Beşiktaş Çarşı No:5",
+			"phone":  "05441112233",
+		},
+		"paymentMethod": map[string]interface{}{
+			"id":    "card",
+			"label": "Kapıda Kredi Kartı",
+		},
+	}, map[string]string{
+		"Idempotency-Key": "e2e-guest-order-key-1",
+	})
+	if guestOrderResp.Code != http.StatusCreated {
+		t.Fatalf("guest order creation failed: %d %s", guestOrderResp.Code, guestOrderResp.Body.String())
+	}
+
+	// 15) Sipariş geçmişi (GET /user/orders yalnızca üyenin kendi siparişini döndürür)
+	historyResp := performJSONRequest(r, http.MethodGet, "/user/orders", nil, authHeader)
+	if historyResp.Code != http.StatusOK {
+		t.Fatalf("GET /user/orders failed: %d", historyResp.Code)
+	}
+	var historyData struct {
+		Data []models.Order `json:"data"`
+	}
+	_ = json.Unmarshal(historyResp.Body.Bytes(), &historyData)
+	if len(historyData.Data) != 1 || historyData.Data[0].ID.Hex() != memberOrderID {
+		t.Fatalf("expected 1 order in user history matching %s, got %+v", memberOrderID, historyData.Data)
+	}
+
+	// 16) Sipariş iptali ve stok iadesi
+	cancelResp := performJSONRequest(r, http.MethodPost, "/orders/"+memberOrderID+"/cancel", nil, authHeader)
+	if cancelResp.Code != http.StatusOK {
+		t.Fatalf("POST /orders/:id/cancel failed: %d %s", cancelResp.Code, cancelResp.Body.String())
+	}
+
+	var campProdAfter models.Product
+	_ = db.Collection("products").FindOne(context.Background(), bson.M{"_id": campaignProdID}).Decode(&campProdAfter)
+	if campProdAfter.Stock != 8 {
+		t.Fatalf("expected campaign product stock to be restored to 8 after cancellation, got %d", campProdAfter.Stock)
+	}
+}
