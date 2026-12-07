@@ -75,7 +75,6 @@ func main() {
 	r.GET("/categories", handlers.GetCategories(db))
 	r.GET("/products/campaign", handlers.GetCampaignProducts(db))
 	r.POST("/orders", handlers.CreateOrder(db, config.AppEnv.JWTSecret))
-	r.GET("/orders", handlers.GetOrders(db))
 
 	user := r.Group("/user")
 	user.Use(middleware.UserAuth(config.AppEnv.JWTSecret))
@@ -103,6 +102,7 @@ func main() {
 		admin.PUT("/categories/:id", handlers.UpdateCategory(db))
 		admin.DELETE("/categories/:id", handlers.DeleteCategory(db))
 
+		admin.GET("/orders", handlers.GetOrders(db))
 		admin.DELETE("/orders/:id", handlers.DeleteOrder(db))
 	}
 	port := os.Getenv("PORT")
