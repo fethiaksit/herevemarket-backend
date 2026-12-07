@@ -34,13 +34,13 @@ func main() {
 	}
 
 	if err := database.EnsureProductIndexes(db); err != nil {
-		log.Println("⚠️ product index warning: %v", err)
+		log.Printf("⚠️ product index warning: %v", err)
 	}
 	if err := database.EnsureUserIndexes(db); err != nil {
-		log.Println("⚠️ user index warning: %v", err)
+		log.Printf("⚠️ user index warning: %v", err)
 	}
 	if err := database.EnsureOrderIndexes(db); err != nil {
-		log.Println("⚠️ order index warning: %v", err)
+		log.Printf("⚠️ order index warning: %v", err)
 	}
 
 	r := gin.Default()
