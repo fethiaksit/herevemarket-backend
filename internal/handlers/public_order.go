@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -92,6 +93,9 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 
 		var orderID primitive.ObjectID
 		_, err = session.WithTransaction(ctx, func(sessCtx mongo.SessionContext) (interface{}, error) {
+			// Never trust client-submitted product names, unit prices or totals.
+			pricedItems := make([]models.OrderItem, 0, len(order.Items))
+			var calculatedTotal float64
 			for _, item := range order.Items {
 				var product models.Product
 				err := db.Collection("products").FindOne(
@@ -99,6 +103,7 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 					bson.M{
 						"_id":       item.ProductID,
 						"isDeleted": bson.M{"$ne": true},
+						"isActive":  bson.M{"$ne": false},
 					},
 				).Decode(&product)
 				if err == mongo.ErrNoDocuments {
@@ -108,6 +113,9 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 					return nil, err
 				}
 
+				if product.Price <= 0 || math.IsNaN(product.Price) || math.IsInf(product.Price, 0) {
+					return nil, errors.New("invalid stored product price")
+				}
 				if product.Stock < item.Quantity {
 					return nil, outOfStockError{
 						ProductID: item.ProductID,
@@ -119,6 +127,7 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 				filter := bson.M{
 					"_id":       item.ProductID,
 					"isDeleted": bson.M{"$ne": true},
+					"isActive":  bson.M{"$ne": false},
 					"stock":     bson.M{"$gte": item.Quantity},
 				}
 				update := bson.M{"$inc": bson.M{"stock": -item.Quantity}}
@@ -134,7 +143,16 @@ func CreateOrder(db *mongo.Database, jwtSecret string) gin.HandlerFunc {
 						Requested: item.Quantity,
 					}
 				}
+				pricedItems = append(pricedItems, models.OrderItem{
+					ProductID: item.ProductID,
+					Name: product.Name,
+					Price: product.Price,
+					Quantity: item.Quantity,
+				})
+				calculatedTotal += product.Price * float64(item.Quantity)
 			}
+			order.Items = pricedItems
+			order.TotalPrice = math.Round(calculatedTotal*100) / 100
 
 			res, err := db.Collection("orders").InsertOne(sessCtx, order)
 			if err != nil {

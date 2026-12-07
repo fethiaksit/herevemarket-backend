@@ -34,13 +34,13 @@ func main() {
 	}
 
 	if err := database.EnsureProductIndexes(db); err != nil {
-		log.Println("⚠️ product index warning: %v", err)
+		log.Printf("⚠️ product index warning: %v", err)
 	}
 	if err := database.EnsureUserIndexes(db); err != nil {
-		log.Println("⚠️ user index warning: %v", err)
+		log.Printf("⚠️ user index warning: %v", err)
 	}
 	if err := database.EnsureOrderIndexes(db); err != nil {
-		log.Println("⚠️ order index warning: %v", err)
+		log.Printf("⚠️ order index warning: %v", err)
 	}
 
 	r := gin.Default()
@@ -74,8 +74,8 @@ func main() {
 	r.GET("/products", handlers.GetProducts(db))
 	r.GET("/categories", handlers.GetCategories(db))
 	r.GET("/products/campaign", handlers.GetCampaignProducts(db))
+	r.GET("/products/:id", handlers.GetProduct(db))
 	r.POST("/orders", handlers.CreateOrder(db, config.AppEnv.JWTSecret))
-	r.GET("/orders", handlers.GetOrders(db))
 
 	user := r.Group("/user")
 	user.Use(middleware.UserAuth(config.AppEnv.JWTSecret))
@@ -103,6 +103,7 @@ func main() {
 		admin.PUT("/categories/:id", handlers.UpdateCategory(db))
 		admin.DELETE("/categories/:id", handlers.DeleteCategory(db))
 
+		admin.GET("/orders", handlers.GetOrders(db))
 		admin.DELETE("/orders/:id", handlers.DeleteOrder(db))
 	}
 	port := os.Getenv("PORT")
