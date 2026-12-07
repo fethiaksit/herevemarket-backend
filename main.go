@@ -74,6 +74,7 @@ func main() {
 	r.GET("/products", handlers.GetProducts(db))
 	r.GET("/categories", handlers.GetCategories(db))
 	r.GET("/products/campaign", handlers.GetCampaignProducts(db))
+	r.GET("/products/:id", handlers.GetProduct(db))
 	r.POST("/orders", handlers.CreateOrder(db, config.AppEnv.JWTSecret))
 
 	user := r.Group("/user")
